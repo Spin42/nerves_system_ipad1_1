@@ -13,6 +13,13 @@ A [Nerves](https://nerves-project.org) system for the **first-generation
 iPad, model identifier iPad1,1**. Nerves runs from the iPad's internal flash,
 next to iOS, and is started from an icon on the iOS home screen.
 
+<p align="center">
+  <img src="docs/images/launcher-icon.jpg" alt="The Nerves launcher icon on the iOS 5 home screen" width="45%">
+  <img src="docs/images/nerves-on-ipad1.jpg" alt="Nerves running on an iPad 1, with the IEx prompt on its screen" width="45%">
+</p>
+<p align="center"><em>The launcher on the iOS home screen, and Nerves running from the iPad's flash
+with IEx on its screen (serial number hidden).</em></p>
+
 ## Supported device
 
 | | |
