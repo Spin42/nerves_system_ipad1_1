@@ -160,3 +160,46 @@ As on the iPad 2: the Nerves partition is found by name; the serial number
 is read on each iPad. Fixed: the model and iOS build (iPad1,1, 9B206), the
 1 GiB partition, the flash geometry (k48nand identifies it and refuses
 another), and the USB network addresses (from `dts/k48ap.dts`).
+
+## Apple's files
+
+`scripts/prepare` (or `mix ipad1.prepare`) builds the iOS package on the
+user's computer from the iPad1,1 iOS 5.1.1 restore image, fetched from
+Apple's download server and checked against Apple's SHA-1.
+`ios/bootchain/derive.py` takes iBSS and iBEC out of it, decrypts them with
+the published firmware keys of that build, turns off their signature checks
+(iBoot32Patcher's byte patches, each checked against the original bytes),
+and adds two small hooks of ours (`ios/bootchain/*.S`): iBSS chains to iBEC,
+and iBEC jumps to the payload k48ap-hold staged. Every input being pinned,
+the derived files are the same for everyone: `ios/bootchain/expected.txt`
+lists their sizes and hashes, `derive.py` refuses anything else, and the
+helper checks the installed files before each start.
+
+The launcher's iOS programs need Apple's `ld64` linker, so `ios/prebuilt`
+holds them built; `scripts/build-ios-programs` rebuilds them byte for byte.
+
+## Provenance
+
+Files derived from [Project Cascadia](https://github.com/rzxvx/Project-Cascadia)'s
+`devices/a5` tree (pull request #45), GPL-2.0:
+
+- `packages/k48-nand/src/`: ports of the K93 raw-NAND tools `k93nand`,
+  `k93nandw` and `k93yaftl` to the A4's controller and iOS 5.1.1's YAFTL
+- `linux/0004-…patch`: the S5L SDIO host driver, with the A4's compatible
+  and clock gate added
+- `linux/0005-…patch`: the HDQ battery gauge, adapted from the iPad mini's
+- `linux/0007-…patch`: brcmfmac's support for Apple's BCM4329 firmware
+
+Taken from `nerves_system_ipad2_1`: the structure of this system, the
+firmware layout and its tasks, the launcher's slot logic and environment
+code (`ios/lib`), the partition planner, the package writer and the Mix
+tasks, adapted to the iPad 1.
+
+Written for this system or for the iPad 1 port: the other kernel patches
+(timer, watchdog and restart, I2C, backlight, brcmfmac's association
+request, the device tree), the trampoline, k48ap-hold, the initramfs and
+the Wi-Fi firmware region.
+
+No file in this repository contains Apple's code or firmware. The prepare
+step derives Apple's loaders on the user's computer, and the launcher copies
+the Wi-Fi firmware from the iPad's own iOS.

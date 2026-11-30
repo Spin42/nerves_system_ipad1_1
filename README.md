@@ -84,9 +84,9 @@ mix ipad1.install root@IPAD-ADDRESS
 ```
 
 Step 3 shows the warning at the top of this page and asks you to accept it.
-Its first run installs the launcher package and prepares the `Nerves`
-partition: a 1 GiB partition named `Linux` is renamed, or else the iOS Data
-partition is shrunk by 1 GiB and `Nerves` is added. iOS only shows the change
+Its first run installs the launcher package and prepares the "Nerves"
+partition: a 1 GiB partition named "Linux" is renamed, or else the iOS Data
+partition is shrunk by 1 GiB and "Nerves" is added. iOS only shows the change
 after a restart, so it asks you to **restart the iPad and run the same
 command again**; the second run writes the firmware and checks it by reading
 it back.
@@ -160,12 +160,13 @@ Checked on one iPad1,1 (16 GB, iOS 5.1.1):
 | Internal flash, read and write, through iOS's own FTL | yes; see [the limits](docs/DESIGN.md#the-flash-k48yaftl-over-nbd) |
 | The launcher's start, slot A's root, the application partition | yes |
 | Application data kept across a restart through iOS | yes |
-| Renaming a `Linux` partition to `Nerves` from iOS | yes |
+| Renaming a "Linux" partition to "Nerves" from iOS | yes |
 | USB networking and SSH | yes |
 | The iPad's own serial number | provided by the launcher |
-| Wi-Fi firmware, copied from iOS into the Nerves disk | yes; joining a network under Nerves is not yet checked |
-| Shrinking Data and adding `Nerves` from iOS | not yet checked on a device |
-| Firmware upload, trial start and revert | not yet checked on a device |
+| Wi-Fi (`VintageNetWiFi`, WPA2), with Apple's firmware copied from iOS | yes |
+| Firmware upload (`mix upload`) into the other slot, its trial start and validation | yes |
+| Revert of an upgrade that does not validate | not yet checked on a device |
+| Shrinking Data and adding "Nerves" from iOS | not yet checked on a device |
 | Touch, GPU, audio, Bluetooth, cameras | no |
 | Starting without iOS | no |
 
