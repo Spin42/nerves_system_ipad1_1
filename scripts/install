@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Install Nerves on a jailbroken iPad1,1 from this computer, over SSH to its
+# iOS 5.1.1. Run scripts/prepare first. Safe to run again: each step is
+# skipped when already done.
+#
+#   scripts/install [--package FILE.deb] [--firmware FILE.fw] [--force-firmware]
+#                   [--yes] root@IPAD-ADDRESS
+#
+#   1. installs the launcher package
+#   2. makes the 1 GiB Nerves partition (nerves-partition): renames a 1 GiB
+#      partition named Linux, or shrinks the Data partition; restart the
+#      iPad when it asks
+#   3. writes the firmware to the Nerves partition if it holds none, and
+#      checks it by reading it back
+#
+# Afterwards firmware is updated from Nerves itself (mix upload); this
+# script is only needed again to start over (--force-firmware erases the
+# Nerves disk's firmware and application data). --yes skips the question
+# that asks you to accept the risks.
+#
+# IPAD_SSH replaces the ssh command, for example to add a key or options.
+# iOS 5's OpenSSH only offers RSA host keys and signatures, which current
+# clients have to be told to accept; the default does that:
+#   IPAD_SSH="ssh -i ~/.ssh/ipad -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa" \
+#       scripts/install root@192.168.1.20
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+firmware=$root/example/_build/ipad1_1_dev/nerves/images/example.fw
+deb=
+force=no
+accepted=no
+usage() {
+    echo "usage: scripts/install [--package FILE.deb] [--firmware FILE.fw] [--force-firmware] [--yes] root@IPAD-ADDRESS" >&2
+    exit 2
+}
+while [ $# -gt 1 ]; do
+    case "$1" in
+    --package) deb=$2; shift 2 ;;
+    --firmware) firmware=$2; shift 2 ;;
+    --force-firmware) force=yes; shift ;;
+    --yes) accepted=yes; shift ;;
+    *) usage ;;
+    esac
+done
+[ $# -eq 1 ] || usage
+target=$1
+# shellcheck disable=SC2206
+ssh=(${IPAD_SSH:-ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa} "$target")
+[ -n "$deb" ] || deb=$(ls -t "$root"/build/ipad/nerves-ipad1_1-*.deb 2>/dev/null | head -n 1)
+[ -n "$deb" ] && [ -s "$deb" ] || { echo "no launcher package: run scripts/prepare first" >&2; exit 1; }
+[ -s "$firmware" ] || { echo "no firmware at $firmware: build it (mix firmware) or pass --firmware" >&2; exit 1; }
+
+if [ "$accepted" = no ]; then
+    cat "$root/scripts/notice.txt"
+    [ -t 0 ] || { echo "run again with --yes to accept this" >&2; exit 1; }
+    printf 'Type "yes" to accept and continue: '
+    read -r answer
+    [ "$answer" = yes ] || { echo "nothing was changed" >&2; exit 1; }
+fi
+for tool in fwup python3 dpkg-deb sha256sum; do
+    command -v "$tool" >/dev/null || { echo "$tool is needed on this computer" >&2; exit 1; }
+done
+tool=/usr/local/nerves-ipad1/nerves-partition
+helper=/usr/libexec/nerves-ipad1-helper
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+echo "==> Checking the iPad"
+identity=$("${ssh[@]}" 'sysctl -n hw.machine kern.osversion' | tr '\n' ' ')
+[ "$identity" = "iPad1,1 9B206 " ] || { echo "this is '$identity', not an iPad1,1 on iOS 5.1.1 (9B206)" >&2; exit 1; }
+"${ssh[@]}" 'command -v openssl >/dev/null && command -v dpkg >/dev/null' ||
+    { echo "the iPad needs OpenSSL and dpkg (from Cydia)" >&2; exit 1; }
+
+version=$(dpkg-deb -f "$deb" Version)
+if [ "$("${ssh[@]}" "dpkg-query -W -f='\${Version}' local.nerves.ipad1 2>/dev/null || true")" = "$version" ]; then
+    echo "==> Launcher package $version is already installed"
+else
+    echo "==> Installing the launcher package $version"
+    sum=$(sha256sum "$deb" | cut -d' ' -f1)
+    # A new file name each time: iOS kills programs replaced in place.
+    "${ssh[@]}" "cat > /var/root/nerves-$sum.deb" < "$deb"
+    "${ssh[@]}" "openssl dgst -sha256 /var/root/nerves-$sum.deb | grep -q $sum && dpkg -i /var/root/nerves-$sum.deb; status=\$?; rm -f /var/root/nerves-$sum.deb; sync; exit \$status"
+fi
+
+status=$("${ssh[@]}" "$tool status" || true)
+node=$(printf '%s\n' "$status" | sed -n 's/^device: //p')
+if [ -z "$node" ]; then
+    echo "==> Making the Nerves partition"
+    plan=$("${ssh[@]}" "$tool plan" || true)
+    printf '%s\n' "$plan" | sed 's/^/    /'
+    printf '%s\n' "$plan" | grep -q '^plan: ' || { echo "the Nerves partition cannot be made; see above" >&2; exit 1; }
+    if printf '%s\n' "$plan" | grep -q '^plan: shrink'; then
+        # fsck_hfs refuses a live check whose output goes to the volume it
+        # checks, so the report is kept in memory.
+        "${ssh[@]}" 'report=$(/sbin/fsck_hfs -n -l /dev/disk0s1s2 2>&1) || { echo "$report"; exit 1; }' ||
+            { echo "the Data filesystem did not pass its check; nothing was changed" >&2; exit 1; }
+    fi
+    set +e
+    "${ssh[@]}" "$tool ensure --yes" < /dev/null | sed 's/^/    /'
+    result=${PIPESTATUS[0]}
+    set -e
+    case "$result" in
+    0) echo "==> The Nerves partition was made. Restart the iPad, then run this script again."; exit 0 ;;
+    14) echo "The partition table update stopped part-way. Do not restart the iPad; get help with the output above." >&2 ;;
+    *) echo "The Nerves partition was not made (status $result); nothing was changed." >&2 ;;
+    esac
+    exit 1
+fi
+node=${node/\/dev\/disk/\/dev\/rdisk}
+if ! "${ssh[@]}" "test -e $node"; then
+    echo "==> The Nerves partition is not published yet. Restart the iPad, then run this script again."
+    exit 0
+fi
+
+set +e
+"${ssh[@]}" "$helper check" > "$work/check" 2>&1
+check=$?
+set -e
+if [ "$force" = no ] && [ "$check" != 80 ]; then
+    echo "==> The Nerves disk already holds firmware:"
+    sed 's/^/    /' "$work/check"
+    echo "    Update it from Nerves (mix upload), or pass --force-firmware to start over."
+else
+    echo "==> Writing the firmware to $node"
+    fwup -a -q -d "$work/disk.img" -i "$firmware" -t complete
+    # Only the parts of the image that hold data are sent, in 1 MiB units:
+    # whole 4 KiB blocks at 4 KiB offsets, as the raw device needs.
+    python3 - "$work" <<'PY' > "$work/runs"
+import sys
+work = sys.argv[1]
+data = open(work + "/disk.img", "rb").read()
+unit = 1 << 20
+used = [i for i in range(0, len(data), unit) if data[i:i + unit].strip(b"\0")]
+runs = []
+for offset in used:
+    if runs and runs[-1][1] == offset:
+        runs[-1][1] = offset + unit
+    else:
+        runs.append([offset, offset + unit])
+for number, (start, end) in enumerate(runs):
+    chunk = data[start:end]
+    chunk += bytes(-len(chunk) % unit)
+    open("%s/run%d" % (work, number), "wb").write(chunk)
+    print(number, start // unit, len(chunk) // unit)
+PY
+    while read -r number start count; do
+        sum=$(sha256sum "$work/run$number" | cut -d' ' -f1)
+        echo "    $count MiB at $start MiB"
+        # dd gathers the pipe's short reads into whole 1 MiB writes.
+        "${ssh[@]}" "dd of=$node ibs=65536 obs=1048576 seek=$start 2>/dev/null && sync" < "$work/run$number" ||
+            { echo "the firmware could not be written" >&2; exit 1; }
+        "${ssh[@]}" "dd if=$node bs=1048576 skip=$start count=$count 2>/dev/null | openssl dgst -sha256 | grep -q $sum" \
+            < /dev/null || { echo "the firmware did not read back as written" >&2; exit 1; }
+    done < "$work/runs"
+    "${ssh[@]}" "sync; $helper check" < /dev/null | sed 's/^/    /' || true
+fi
+echo "==> Done. Tap the Nerves icon on the iPad, or run: ${IPAD_SSH:-ssh} $target $helper boot"

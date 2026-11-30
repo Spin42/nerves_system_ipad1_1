@@ -1,0 +1,29 @@
+#!/bin/sh
+# Run by erlinit before the Erlang VM starts.
+
+# The initramfs hands over a /run that holds the NAND tools' state and bus
+# locks (/run/k48nand) and the flash server's log, and erlinit mounts a new
+# /run over it. The flash server's working directory is that k48nand
+# directory, so it is bound to /run/k48nand again: a NAND tool started later
+# finds the server's locks there and never resets the bus under it.
+for p in /proc/[0-9]*; do
+    [ "$(cat "$p/comm" 2>/dev/null)" = k48yaftl ] || continue
+    mkdir -p /run/k48nand && mount --bind "$p/cwd" /run/k48nand
+    break
+done
+
+# Loading the crypto NIF calls getrandom(2), which blocks the BEAM until the
+# kernel has entropy. This SoC has no hardware generator, so rngd feeds the
+# kernel from CPU timing jitter.
+/usr/sbin/rngd
+
+# The kernel's USB gadget has a serial function next to the network one, and
+# hosts probe it. Data left unread there stalls the gadget's receive path and
+# the network with it, so the port is drained. It is reopened after every
+# hangup, which the kernel issues when the host re-enumerates.
+(
+    while :; do
+        cat /dev/ttyGS0 > /dev/null 2>&1
+        sleep 1
+    done
+) &

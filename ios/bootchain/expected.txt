@@ -1,0 +1,7 @@
+# The files of the iOS package that come from Apple's IPSW: where the
+# package installs them, their size and SHA-256. Every input is pinned, so
+# they are the same for everyone. scripts/prepare checks what it derives
+# against this list, and the helper checks the installed files before each
+# start.
+/usr/local/nerves-ipad1/ibss.bin 65536 2152d477ecb5c5f1c53b205088aee2d5004584b9bbabb7169c7f237da26d757c
+/usr/local/nerves-ipad1/ibec.bin 184320 80ad836fdceb230c56cc0fed5bf93e0820253fe645ef74b77e058d93340bb25b

@@ -1,0 +1,208 @@
+Subject: [PATCH 3/9] i2c: add the Apple S5L8930X (A4) I2C controller
+
+The I2C controllers of the A4, which carry the iPad 1's PMU, chargers
+and the GPIO expander that holds the Wi-Fi chip in reset.
+---
+diff --git a/drivers/i2c/busses/Kconfig b/drivers/i2c/busses/Kconfig
+--- a/drivers/i2c/busses/Kconfig
++++ b/drivers/i2c/busses/Kconfig
+@@ -1530,4 +1530,11 @@
+           This driver can also be built as a module. If so, the module
+           will be called i2c-virtio.
+ 
++config I2C_S5L8930X
++	tristate "Apple A4 (S5L8930X) I2C controller"
++	depends on ARM && OF
++	help
++	  The I2C controllers of the Apple A4, used by the iPad 1 for its
++	  PMU and chargers.
++
+ endmenu
+diff --git a/drivers/i2c/busses/Makefile b/drivers/i2c/busses/Makefile
+--- a/drivers/i2c/busses/Makefile
++++ b/drivers/i2c/busses/Makefile
+@@ -160,3 +160,4 @@
+ obj-$(CONFIG_I2C_VIRTIO)	+= i2c-virtio.o
+ 
+ ccflags-$(CONFIG_I2C_DEBUG_BUS) := -DDEBUG
++obj-$(CONFIG_I2C_S5L8930X) += i2c-s5l8930x.o
+diff --git a/drivers/i2c/busses/i2c-s5l8930x.c b/drivers/i2c/busses/i2c-s5l8930x.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/i2c/busses/i2c-s5l8930x.c
+@@ -0,0 +1,175 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * I2C controllers of the Apple A4 (S5L8930X), as in the iPad 1.
++ *
++ * The controller runs a whole transfer by itself: slave address, one
++ * register byte, then either the data written from its FIFO or a repeated
++ * start and the data read into it. So it can do a write of one register
++ * byte plus data, and a one-byte register write followed by a read -- the
++ * two forms the PMU and the LTC4099 chargers use -- and nothing else.
++ *
++ *   0x00  slave address (7 bits)       0x18  data length (at most 0x80)
++ *   0x08  control, 0x30                0x20  data FIFO
++ *   0x0c  status: 0 while busy, bit 4  0x24  go: bit 2 start, bit 0 write
++ *         done, bit 5 no acknowledge;
++ *         write back to clear; the
++ *         next transfer waits until
++ *         it is clear
++ *   0x10  register byte
++ *   0x14  0
++ *
++ * The register layout follows what iBEC's own I2C routines and openiBoot
++ * program. Polled: a transfer to the PMU or a charger is a few bytes.
++ */
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#define I2C_ADDR	0x00
++#define I2C_CTRL	0x08
++#define  I2C_CTRL_INIT	0x30
++#define I2C_STATUS	0x0c
++#define  I2C_STATUS_NAK	BIT(5)
++#define  I2C_STATUS_CLR	0x37
++#define I2C_REG		0x10
++#define I2C_ZERO	0x14
++#define I2C_LEN		0x18
++#define I2C_FIFO	0x20
++#define I2C_GO		0x24
++#define  I2C_GO_WRITE	BIT(0)
++#define  I2C_GO_START	BIT(2)
++#define I2C_MAX_LEN	0x80
++
++struct s5l_i2c {
++	struct i2c_adapter adap;
++	void __iomem *base;
++};
++
++static int s5l_i2c_run(struct s5l_i2c *i, u16 addr, u8 reg, u8 *buf, u16 len, bool write)
++{
++	u32 status;
++	int ret, k;
++
++	/* A transfer waits while the status of the previous one is still
++	 * set, so clear it first. */
++	status = readl(i->base + I2C_STATUS);
++	if (status) {
++		writel(status, i->base + I2C_STATUS);
++		ret = readl_poll_timeout(i->base + I2C_STATUS, status, !status, 10, 10000);
++		if (ret) {
++			dev_warn(&i->adap.dev, "status stuck at %#x\n", status);
++			return ret;
++		}
++	}
++
++	writel(addr, i->base + I2C_ADDR);
++	writel(0, i->base + I2C_ZERO);
++	writel(reg, i->base + I2C_REG);
++	writel(len, i->base + I2C_LEN);
++	if (write)
++		for (k = 0; k < len; k++)
++			writel(buf[k], i->base + I2C_FIFO);
++	writel(I2C_GO_START | (write ? I2C_GO_WRITE : 0), i->base + I2C_GO);
++
++	ret = readl_poll_timeout(i->base + I2C_STATUS, status, status, 20, 100000);
++	if (ret) {
++		dev_warn(&i->adap.dev, "transfer to %#x timed out\n", addr);
++		return ret;
++	}
++	if (!write && !(status & I2C_STATUS_NAK))
++		for (k = 0; k < len; k++)
++			buf[k] = readl(i->base + I2C_FIFO);
++	writel(status, i->base + I2C_STATUS);
++	dev_dbg(&i->adap.dev, "%#x reg %#x: status %#x\n", addr, reg, status);
++	return status & I2C_STATUS_NAK ? -ENXIO : 0;
++}
++
++static int s5l_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
++{
++	struct s5l_i2c *i = i2c_get_adapdata(adap);
++	struct i2c_msg *w = &msgs[0];
++	int ret;
++
++	if (w->flags & I2C_M_RD || !w->len)
++		return -EOPNOTSUPP;
++	if (num == 1) {
++		if (w->len - 1 > I2C_MAX_LEN)
++			return -EOPNOTSUPP;
++		ret = s5l_i2c_run(i, w->addr, w->buf[0], w->buf + 1, w->len - 1, true);
++	} else if (num == 2 && w->len == 1 && msgs[1].flags & I2C_M_RD &&
++		   msgs[1].addr == w->addr && msgs[1].len && msgs[1].len <= I2C_MAX_LEN) {
++		ret = s5l_i2c_run(i, w->addr, w->buf[0], msgs[1].buf, msgs[1].len, false);
++	} else {
++		return -EOPNOTSUPP;
++	}
++	return ret ? ret : num;
++}
++
++static u32 s5l_i2c_func(struct i2c_adapter *adap)
++{
++	return I2C_FUNC_I2C | I2C_FUNC_SMBUS_BYTE_DATA | I2C_FUNC_SMBUS_WORD_DATA |
++	       I2C_FUNC_SMBUS_I2C_BLOCK;
++}
++
++static const struct i2c_algorithm s5l_i2c_algo = {
++	.master_xfer = s5l_i2c_xfer,
++	.functionality = s5l_i2c_func,
++};
++
++static const struct i2c_adapter_quirks s5l_i2c_quirks = {
++	.flags = I2C_AQ_COMB_WRITE_THEN_READ | I2C_AQ_NO_ZERO_LEN,
++	.max_num_msgs = 2,
++	.max_comb_1st_msg_len = 1,
++	.max_read_len = I2C_MAX_LEN,
++	.max_write_len = I2C_MAX_LEN + 1,
++};
++
++static int s5l_i2c_probe(struct platform_device *pdev)
++{
++	struct s5l_i2c *i;
++
++	i = devm_kzalloc(&pdev->dev, sizeof(*i), GFP_KERNEL);
++	if (!i)
++		return -ENOMEM;
++	i->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(i->base))
++		return PTR_ERR(i->base);
++
++	/* iBoot leaves the clock gate on and the controller set up. */
++	if (!readl(i->base + I2C_CTRL))
++		writel(I2C_CTRL_INIT, i->base + I2C_CTRL);
++	writel(I2C_STATUS_CLR, i->base + I2C_STATUS);
++
++	i->adap.owner = THIS_MODULE;
++	i->adap.algo = &s5l_i2c_algo;
++	i->adap.quirks = &s5l_i2c_quirks;
++	i->adap.dev.parent = &pdev->dev;
++	i->adap.dev.of_node = pdev->dev.of_node;
++	i->adap.nr = -1;
++	strscpy(i->adap.name, dev_name(&pdev->dev), sizeof(i->adap.name));
++	i2c_set_adapdata(&i->adap, i);
++	platform_set_drvdata(pdev, i);
++	return devm_i2c_add_adapter(&pdev->dev, &i->adap);
++}
++
++static const struct of_device_id s5l_i2c_of_match[] = {
++	{ .compatible = "apple,s5l8930x-i2c" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, s5l_i2c_of_match);
++
++static struct platform_driver s5l_i2c_driver = {
++	.probe = s5l_i2c_probe,
++	.driver = {
++		.name = "i2c-s5l8930x",
++		.of_match_table = s5l_i2c_of_match,
++	},
++};
++module_platform_driver(s5l_i2c_driver);
++
++MODULE_DESCRIPTION("Apple A4 (S5L8930X) I2C controller");
++MODULE_LICENSE("GPL");

@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Apple iPad 1 (iPad1,1, board K48AP, SoC S5L8930X "A4").
+ *
+ * Addresses and interrupts come from the device tree that iOS 5.1.1
+ * publishes: arm-io maps its children at 0x80000000, the four PL192 VICs
+ * sit at 0xbf200000 (32 lines each, interrupt n of iOS is line n % 32 of
+ * VIC n / 32), and iBoot leaves a 32-bit framebuffer at 0x4f6fc000, right
+ * after the RAM that iOS uses.
+ */
+/dts-v1/;
+
+/ {
+	model = "Apple iPad 1 (K48AP)";
+	compatible = "apple,k48ap", "apple,s5l8930x";
+	#address-cells = <1>;
+	#size-cells = <1>;
+	interrupt-parent = <&vic0>;
+
+	aliases {
+		i2c0 = &i2c0;
+		i2c2 = &i2c2;
+	};
+
+	chosen {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		/* brcmfmac.feature_disable=0x2000: no firmware supplicant; with
+		 * Apple's BCM4329 firmware the driver never sees its handshake
+		 * finish (iPad 2), so wpa_supplicant does it. nbd.max_part=4:
+		 * the partitions of the Nerves disk, /dev/nbd0p1 to p3. */
+		bootargs = "earlycon=s5l,0x82500000 keep_bootcon console=tty0 printk.devkmsg=on loglevel=4 lpj=5000000 g_cdc.dev_addr=02:4b:34:38:00:01 g_cdc.host_addr=02:4b:34:38:00:02 brcmfmac.feature_disable=0x2000 nbd.max_part=4";
+
+		/* Set in each boot image by boot/make-boot-image.py: the
+		 * trampoline copies the initramfs to 0x48000000. */
+		linux,initrd-start = <0>;
+		linux,initrd-end = <0>;
+
+		/* As iBEC programs the display pipe (window 0x89004000: size
+		 * 0x04000300, base 0x5f6fc000, line 0x1000): the panel scans
+		 * 1024-pixel lines along the long side. */
+		framebuffer@4f6fc000 {
+			compatible = "simple-framebuffer";
+			reg = <0x4f6fc000 0x300000>;
+			width = <1024>;
+			height = <768>;
+			stride = <4096>;
+			format = "x8r8g8b8";
+		};
+	};
+
+	/* The Wi-Fi chip's reset, as openiBoot pulses it: low, then high
+	 * and 150 ms before the first command. */
+	wifi_pwrseq: wifi-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		reset-gpios = <&egpio 1 1>;
+		post-power-on-delay-ms = <150>;
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0x40000000 0x0f6fc000>;
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a8";
+			reg = <0>;
+		};
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		vic0: interrupt-controller@bf200000 {
+			compatible = "arm,pl192-vic";
+			reg = <0xbf200000 0x1000>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+		};
+
+		vic1: interrupt-controller@bf210000 {
+			compatible = "arm,pl192-vic";
+			reg = <0xbf210000 0x1000>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+		};
+
+		vic2: interrupt-controller@bf220000 {
+			compatible = "arm,pl192-vic";
+			reg = <0xbf220000 0x1000>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+		};
+
+		vic3: interrupt-controller@bf230000 {
+			compatible = "arm,pl192-vic";
+			reg = <0xbf230000 0x1000>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+		};
+
+		/* The system timer: a 64-bit 24 MHz counter and count-down timers
+		 * in the power manager block; timer 0 interrupts on line 6. */
+		timer@bf100000 {
+			compatible = "apple,s5l8930x-timer";
+			reg = <0xbf100000 0x6000>;
+			interrupts = <6>;
+			clock-frequency = <24000000>;
+		};
+
+		/* The watchdog block (wdt v1, as on the A5): counter, bite
+		 * compare and control. Its bite is the only reset, so the
+		 * kernel restarts through it. */
+		watchdog@bf102020 {
+			compatible = "apple,s5l8930x-wdt";
+			reg = <0xbf102020 0x10>;
+		};
+
+		/* I2C 0: the D1815 PMU (0x74) and charger 0, an LTC4099 (0x09);
+		 * I2C 2: charger 1 (0x09). Clock gates 0x39 and 0x3b, which
+		 * iBoot leaves on. */
+		i2c0: i2c@83200000 {
+			compatible = "apple,s5l8930x-i2c";
+			reg = <0x83200000 0x1000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* A TCA6408 expander: pin 0 resets Bluetooth, pin 1 the
+			 * Wi-Fi chip (both low out of iBoot), pin 3 is wlan wake. */
+			egpio: gpio@20 {
+				compatible = "ti,tca6408";
+				reg = <0x20>;
+				gpio-controller;
+				#gpio-cells = <2>;
+			};
+		};
+
+		i2c2: i2c@83400000 {
+			compatible = "apple,s5l8930x-i2c";
+			reg = <0x83400000 0x1000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		/* The backlight's LED driver on the single-wire interface (iOS:
+		 * swi, command-iset 1); its enable pin is GPIO 0x1403, its clock
+		 * gate PMGR 0x3e. */
+		backlight@bf600000 {
+			compatible = "apple,s5l8930x-swi-backlight";
+			reg = <0xbf600000 0x1000>,
+			      <0xbfa0028c 0x4>,
+			      <0xbf101108 0x4>;
+		};
+
+		/* The battery gauge (iOS: gas-gauge, bq27540) on HDQ through
+		 * UART5, which iBoot leaves in 8N2 at 57600 baud from 24 MHz. */
+		battery@82a00000 {
+			compatible = "apple,s5l8930x-hdq-battery";
+			reg = <0x82a00000 0x1000>;
+		};
+
+		/* The SDIO host (iOS: sdio, interrupt 38 = VIC1 line 6) with the
+		 * BCM4329 Wi-Fi chip. The second register is its PMGR clock
+		 * gate, 0x24, which iBoot leaves off. */
+		sdio@80000000 {
+			compatible = "apple,s5l8930x-sdio";
+			reg = <0x80000000 0x1000>,
+			      <0xbf1010a0 0x4>;
+			interrupt-parent = <&vic1>;
+			interrupts = <6>;
+			bus-width = <4>;
+			non-removable;
+			cap-sd-highspeed;
+			max-frequency = <25000000>;
+			keep-power-in-suspend;
+			mmc-pwrseq = <&wifi_pwrseq>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			wifi@1 {
+				compatible = "brcm,bcm4329-fmac";
+				reg = <1>;
+			};
+		};
+
+		/* The DesignWare OTG controller ("usb-device"), interrupt 13. iBEC
+		 * leaves it and its PHY at 0x86000000 powered and clocked, and the
+		 * trampoline switches on clock gates 0x18 and 0x1d. Core 2.72a with
+		 * dedicated TX FIFOs in 2024 words of RAM (GHWCFG3); the FIFO sizes
+		 * are the ones iOS programs. */
+		usb@86100000 {
+			compatible = "snps,dwc2";
+			reg = <0x86100000 0x3000>;
+			interrupts = <13>;
+			dr_mode = "peripheral";
+			g-rx-fifo-size = <539>;
+			g-np-tx-fifo-size = <16>;
+			g-tx-fifo-size = <64 256 256 256 256 256>;
+		};
+	};
+};

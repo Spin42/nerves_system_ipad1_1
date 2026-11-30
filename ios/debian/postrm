@@ -1,0 +1,12 @@
+#!/bin/sh
+# The payload the helper staged goes too. The Nerves partition and
+# its firmware stay; see the README.
+case "$1" in
+remove|purge)
+    rm -f /var/run/nerves-ipad1-payload.bin
+    rmdir /usr/local/nerves-ipad1 2>/dev/null
+    sync
+    su -c /usr/bin/uicache mobile || true
+    ;;
+esac
+exit 0

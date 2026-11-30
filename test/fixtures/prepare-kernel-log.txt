@@ -1,0 +1,88 @@
+k93-fmi-stop-v1: begin fixed guards; four stores maximum
+k93-fmi-stop-v1: guarded power=0x00000300 enabled=0xfffffe18 fmi_power=0x000002ff,0x000002ff,0x000002ff,0x000002ff
+k93-fmi-stop-v1: register=0 before=0x00001100 seed=0xfffffe18 after=0x00000000
+k93-fmi-stop-v1: register=1 before=0x00000000 seed=0xfffffe18 after=0x00000000
+k93-fmi-stop-v1: register=2 before=0x00001100 seed=0xfffffe18 after=0x00000000
+k93-fmi-stop-v1: register=3 before=0x00000000 seed=0xfffffe18 after=0x00000000
+k93-fmi-stop-v1: value=complete power_after=0x00000300 enabled_after=0xfffffe18 halt_proven=0
+k93-cdma-abort5-v1: begin fixed guards
+k93-cdma-abort5-v1: guarded; opening channel 5 then immediate abort
+k93-cdma-abort5-v1: value=complete mirror_on=0xfffffe38 csr=0x00020000 dbr=0x00000000 csr_again=0x00020000 mask_clear=0 polls=1000 mirror_off=0xfffffe18 drain_proven=0
+k93-cdma-abort-rest-v1: begin fixed channel 6-8 trial
+k93-cdma-abort-rest-v1: guarded channel=6 opening then immediate abort
+k93-cdma-abort-rest-v1: channel=6 on=0xfffffe58 csr=0x00020000 dbr=0x00000000 again=0x00020000 polls=1 off=0xfffffe18
+k93-cdma-abort-rest-v1: guarded channel=7 opening then immediate abort
+k93-cdma-abort-rest-v1: channel=7 on=0xfffffe98 csr=0x00020000 dbr=0x00000000 again=0x00020000 polls=1 off=0xfffffe18
+k93-cdma-abort-rest-v1: guarded channel=8 opening then immediate abort
+k93-cdma-abort-rest-v1: channel=8 on=0xffffff18 csr=0x00020000 dbr=0x00000000 again=0x00020000 polls=1 off=0xfffffe18
+k93-cdma-abort-rest-v1: value=complete accepted_channels=3 drain_proven=0
+k93-iop-clock-off-v1: begin guarded one-write trial
+k93-iop-clock-off-v1: guard=0 before=0x00000300 after=0x00000300
+k93-iop-clock-off-v1: guard=1 before=0xfffffe18 after=0xfffffe18
+k93-iop-clock-off-v1: guard=2 before=0x000002ff after=0x000002ff
+k93-iop-clock-off-v1: guard=3 before=0x000002ff after=0x000002ff
+k93-iop-clock-off-v1: guard=4 before=0x000002ff after=0x000002ff
+k93-iop-clock-off-v1: guard=5 before=0x000002ff after=0x000002ff
+k93-iop-clock-off-v1: guard=6 before=0x00000000 after=0x00000000
+k93-iop-clock-off-v1: guard=7 before=0x00000000 after=0x00000000
+k93-iop-clock-off-v1: guard=8 before=0x00000000 after=0x00000000
+k93-iop-clock-off-v1: guard=9 before=0x00000000 after=0x00000000
+k93-iop-clock-off-v1: value=complete initial=0xb0000001 written=0x30000001 clock=0x30000001 seed=0x00000300 again=0x30000001 polls=2 accepted=1 halt_proven=0
+k93-cdma-pause5-v1: begin fixed guarded trial
+k93-cdma-pause5-v1: guard=0 before=0x00000300 after=0x00000300
+k93-cdma-pause5-v1: guard=1 before=0xfffffe18 after=0xfffffe18
+k93-cdma-pause5-v1: guard=2 before=0x000002ff after=0x000002ff
+k93-cdma-pause5-v1: guard=3 before=0x000002ff after=0x000002ff
+k93-cdma-pause5-v1: guard=4 before=0x000002ff after=0x000002ff
+k93-cdma-pause5-v1: guard=5 before=0x000002ff after=0x000002ff
+k93-cdma-pause5-v1: guard=6 before=0x00000000 after=0x00000000
+k93-cdma-pause5-v1: guard=7 before=0x00000000 after=0x00000000
+k93-cdma-pause5-v1: guard=8 before=0x00000000 after=0x00000000
+k93-cdma-pause5-v1: guard=9 before=0x00000000 after=0x00000000
+k93-cdma-pause5-v1: guard=10 before=0x30000001 after=0x30000001
+k93-cdma-pause5-v1: initial=0x00020000 initial_dbr=0x00000000 on=0xfffffe38 pause_written=1 paused=0x00220004 pause_polls=1 abort_written=1
+k93-cdma-pause5-v1: value=complete stopped=0x00020000 dbr=0x00000000 again=0x00020000 stop_polls=1 off=0xfffffe18 accepted=1 global_drain_proven=0
+k93-cdma-pause-rest-v1: begin guarded channels6-8 trial
+k93-cdma-pause-rest-v1: channel=6 begin fixed guarded trial
+k93-cdma-pause-rest-v1: guard=0 before=0x00000300 after=0x00000300
+k93-cdma-pause-rest-v1: guard=1 before=0xfffffe18 after=0xfffffe18
+k93-cdma-pause-rest-v1: guard=2 before=0x000002ff after=0x000002ff
+k93-cdma-pause-rest-v1: guard=3 before=0x000002ff after=0x000002ff
+k93-cdma-pause-rest-v1: guard=4 before=0x000002ff after=0x000002ff
+k93-cdma-pause-rest-v1: guard=5 before=0x000002ff after=0x000002ff
+k93-cdma-pause-rest-v1: guard=6 before=0x00000000 after=0x00000000
+k93-cdma-pause-rest-v1: guard=7 before=0x00000000 after=0x00000000
+k93-cdma-pause-rest-v1: guard=8 before=0x00000000 after=0x00000000
+k93-cdma-pause-rest-v1: guard=9 before=0x00000000 after=0x00000000
+k93-cdma-pause-rest-v1: guard=10 before=0x30000001 after=0x30000001
+k93-cdma-pause-rest-v1: initial=0x00020000 initial_dbr=0x00000000 on=0xfffffe58 pause_written=1 paused=0x00220004 pause_polls=1 abort_written=1
+k93-cdma-pause-rest-v1: channel_result=complete stopped=0x00020000 dbr=0x00000000 again=0x00020000 stop_polls=1 off=0xfffffe18 accepted=1 global_drain_proven=0
+k93-cdma-pause-rest-v1: channel=7 begin fixed guarded trial
+k93-cdma-pause-rest-v1: guard=0 before=0x00000300 after=0x00000300
+k93-cdma-pause-rest-v1: guard=1 before=0xfffffe18 after=0xfffffe18
+k93-cdma-pause-rest-v1: guard=2 before=0x000002ff after=0x000002ff
+k93-cdma-pause-rest-v1: guard=3 before=0x000002ff after=0x000002ff
+k93-cdma-pause-rest-v1: guard=4 before=0x000002ff after=0x000002ff
+k93-cdma-pause-rest-v1: guard=5 before=0x000002ff after=0x000002ff
+k93-cdma-pause-rest-v1: guard=6 before=0x00000000 after=0x00000000
+k93-cdma-pause-rest-v1: guard=7 before=0x00000000 after=0x00000000
+k93-cdma-pause-rest-v1: guard=8 before=0x00000000 after=0x00000000
+k93-cdma-pause-rest-v1: guard=9 before=0x00000000 after=0x00000000
+k93-cdma-pause-rest-v1: guard=10 before=0x30000001 after=0x30000001
+k93-cdma-pause-rest-v1: initial=0x00020000 initial_dbr=0x00000000 on=0xfffffe98 pause_written=1 paused=0x00220004 pause_polls=1 abort_written=1
+k93-cdma-pause-rest-v1: channel_result=complete stopped=0x00020000 dbr=0x00000000 again=0x00020000 stop_polls=1 off=0xfffffe18 accepted=1 global_drain_proven=0
+k93-cdma-pause-rest-v1: channel=8 begin fixed guarded trial
+k93-cdma-pause-rest-v1: guard=0 before=0x00000300 after=0x00000300
+k93-cdma-pause-rest-v1: guard=1 before=0xfffffe18 after=0xfffffe18
+k93-cdma-pause-rest-v1: guard=2 before=0x000002ff after=0x000002ff
+k93-cdma-pause-rest-v1: guard=3 before=0x000002ff after=0x000002ff
+k93-cdma-pause-rest-v1: guard=4 before=0x000002ff after=0x000002ff
+k93-cdma-pause-rest-v1: guard=5 before=0x000002ff after=0x000002ff
+k93-cdma-pause-rest-v1: guard=6 before=0x00000000 after=0x00000000
+k93-cdma-pause-rest-v1: guard=7 before=0x00000000 after=0x00000000
+k93-cdma-pause-rest-v1: guard=8 before=0x00000000 after=0x00000000
+k93-cdma-pause-rest-v1: guard=9 before=0x00000000 after=0x00000000
+k93-cdma-pause-rest-v1: guard=10 before=0x30000001 after=0x30000001
+k93-cdma-pause-rest-v1: initial=0x00020000 initial_dbr=0x00000000 on=0xffffff18 pause_written=1 paused=0x00220004 pause_polls=1 abort_written=1
+k93-cdma-pause-rest-v1: channel_result=complete stopped=0x00020000 dbr=0x00000000 again=0x00020000 stop_polls=1 off=0xfffffe18 accepted=1 global_drain_proven=0
+k93-cdma-pause-rest-v1: value=complete accepted_channels=3 global_drain_proven=0

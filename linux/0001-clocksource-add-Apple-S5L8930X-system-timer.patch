@@ -1,0 +1,157 @@
+Subject: [PATCH 1/9] clocksource: add the Apple S5L8930X (A4) system timer
+
+The 24 MHz counter and timer 0 in the A4's power manager block, as the
+iPad 1 uses them: the clocksource, sched_clock and the clock event.
+---
+diff --git a/drivers/clocksource/Kconfig b/drivers/clocksource/Kconfig
+--- a/drivers/clocksource/Kconfig
++++ b/drivers/clocksource/Kconfig
+@@ -753,4 +753,13 @@
+ 	  Enables support for the Cirrus Logic timer block
+ 	  EP93XX.
+ 
++config CLKSRC_S5L8930X
++	bool "Apple S5L8930X (A4) system timer"
++	depends on ARM && OF
++	select TIMER_OF
++	select CLKSRC_MMIO
++	help
++	  The 24 MHz counter and timer in the power manager block of the
++	  Apple A4, used by the iPad 1.
++
+ endmenu
+diff --git a/drivers/clocksource/Makefile b/drivers/clocksource/Makefile
+--- a/drivers/clocksource/Makefile
++++ b/drivers/clocksource/Makefile
+@@ -91,3 +91,4 @@
+ obj-$(CONFIG_GXP_TIMER)			+= timer-gxp.o
+ obj-$(CONFIG_CLKSRC_LOONGSON1_PWM)	+= timer-loongson1-pwm.o
+ obj-$(CONFIG_EP93XX_TIMER)		+= timer-ep93xx.o
++obj-$(CONFIG_CLKSRC_S5L8930X) += timer-s5l8930x.o
+diff --git a/drivers/clocksource/timer-s5l8930x.c b/drivers/clocksource/timer-s5l8930x.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/clocksource/timer-s5l8930x.c
+@@ -0,0 +1,122 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * System timer of the Apple S5L8930X (A4): a free-running 64-bit counter
++ * and count-down timers, all in the power manager block and clocked at
++ * 24 MHz. The register layout follows the iDroid project's S5L8930 timer
++ * (Copyright (c) 2011 Richard Ian Taylor, GPL-2.0).
++ *
++ *   +0x2000 / +0x2004   counter, low and high word
++ *   +0x2008             timer 0 value: counts down, interrupts at zero
++ *   +0x2010             timer 0 control: bit 0 interrupt enable,
++ *                       bit 1 expired (write 1 to clear)
++ */
++#include <linux/clockchips.h>
++#include <linux/clocksource.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_irq.h>
++#include <linux/sched_clock.h>
++
++#define COUNTER_LO	0x2000
++#define COUNTER_HI	0x2004
++#define TIMER0_VALUE	0x2008
++#define TIMER0_CTRL	0x2010
++#define CTRL_IRQ_ENABLE	BIT(0)
++#define CTRL_EXPIRED	BIT(1)
++
++static void __iomem *s5l_base;
++
++static u64 notrace s5l8930x_counter(void)
++{
++	u32 hi = readl_relaxed(s5l_base + COUNTER_HI);
++	u32 lo = readl_relaxed(s5l_base + COUNTER_LO);
++	u32 again = readl_relaxed(s5l_base + COUNTER_HI);
++
++	/* The low word wrapped between the reads. */
++	if (hi != again) {
++		hi = again;
++		lo = readl_relaxed(s5l_base + COUNTER_LO);
++	}
++	return ((u64)hi << 32) | lo;
++}
++
++static u64 s5l8930x_clocksource_read(struct clocksource *cs)
++{
++	return s5l8930x_counter();
++}
++
++static struct clocksource s5l8930x_clocksource = {
++	.name	= "s5l8930x-counter",
++	.rating	= 300,
++	.read	= s5l8930x_clocksource_read,
++	.mask	= CLOCKSOURCE_MASK(64),
++	.flags	= CLOCK_SOURCE_IS_CONTINUOUS,
++};
++
++static int s5l8930x_timer_shutdown(struct clock_event_device *evt)
++{
++	writel(CTRL_EXPIRED, s5l_base + TIMER0_CTRL);
++	writel(0, s5l_base + TIMER0_CTRL);
++	return 0;
++}
++
++static int s5l8930x_timer_set_next_event(unsigned long cycles, struct clock_event_device *evt)
++{
++	writel(0xffffffff, s5l_base + TIMER0_VALUE);
++	writel(CTRL_EXPIRED | CTRL_IRQ_ENABLE, s5l_base + TIMER0_CTRL);
++	writel(CTRL_IRQ_ENABLE, s5l_base + TIMER0_CTRL);
++	writel(cycles, s5l_base + TIMER0_VALUE);
++	return 0;
++}
++
++static struct clock_event_device s5l8930x_clockevent = {
++	.name			= "s5l8930x-timer0",
++	.features		= CLOCK_EVT_FEAT_ONESHOT,
++	.rating			= 300,
++	.set_next_event		= s5l8930x_timer_set_next_event,
++	.set_state_shutdown	= s5l8930x_timer_shutdown,
++	.set_state_oneshot	= s5l8930x_timer_shutdown,
++	.tick_resume		= s5l8930x_timer_shutdown,
++};
++
++static irqreturn_t s5l8930x_timer_interrupt(int irq, void *dev_id)
++{
++	struct clock_event_device *evt = dev_id;
++
++	s5l8930x_timer_shutdown(evt);
++	evt->event_handler(evt);
++	return IRQ_HANDLED;
++}
++
++static int __init s5l8930x_timer_init(struct device_node *np)
++{
++	u32 rate;
++	int irq, ret;
++
++	if (of_property_read_u32(np, "clock-frequency", &rate))
++		rate = 24000000;
++	s5l_base = of_iomap(np, 0);
++	if (!s5l_base)
++		return -ENOMEM;
++	irq = irq_of_parse_and_map(np, 0);
++	if (!irq)
++		return -EINVAL;
++
++	s5l8930x_timer_shutdown(&s5l8930x_clockevent);
++	ret = clocksource_register_hz(&s5l8930x_clocksource, rate);
++	if (ret)
++		return ret;
++	sched_clock_register(s5l8930x_counter, 64, rate);
++
++	ret = request_irq(irq, s5l8930x_timer_interrupt, IRQF_TIMER, "s5l8930x-timer0", &s5l8930x_clockevent);
++	if (ret)
++		return ret;
++	s5l8930x_clockevent.cpumask = cpumask_of(0);
++	s5l8930x_clockevent.irq = irq;
++	clockevents_config_and_register(&s5l8930x_clockevent, rate, 2, 0xf0000000);
++	pr_info("s5l8930x-timer: counter and timer 0 at %u Hz, interrupt %d\n", rate, irq);
++	return 0;
++}
++TIMER_OF_DECLARE(s5l8930x, "apple,s5l8930x-timer", s5l8930x_timer_init);

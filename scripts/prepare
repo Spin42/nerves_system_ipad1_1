@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Prepare everything the iPad needs, on this computer: the iOS launcher
+# package. Nothing is sent to the iPad; scripts/install does that.
+#
+#   scripts/prepare [--ipsw FILE] [--out DIR] [--yes]
+#
+# It needs one file that this repository may not contain, and fetches it
+# into ~/.cache/nerves_system_ipad1_1 unless told where it is: the iPad1,1
+# iOS 5.1.1 restore image (IPSW, about 760 MB), from Apple's own server,
+# checked against Apple's SHA-1. Apple's iBSS and iBEC come out of it.
+#
+# --ipsw FILE   use this IPSW instead of downloading it
+# --out DIR     where the package goes (default build/ipad)
+# --yes         download without asking
+#
+# The package contains Apple's code: do not redistribute it.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+ipsw_name=iPad1,1_5.1.1_9B206_Restore.ipsw
+ipsw_url=https://secure-appldnld.apple.com/iOS5.1.1/041-4292.02120427.Tkk0d/$ipsw_name
+ipsw_sha1=ad9b607439250f2337fe132890dadc4c487beca8
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/nerves_system_ipad1_1
+out=$root/build/ipad
+ipsw=${IPSW:-}
+yes=no
+usage() { echo "usage: scripts/prepare [--ipsw FILE] [--out DIR] [--yes]" >&2; exit 2; }
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --ipsw) [ $# -ge 2 ] || usage; ipsw=$2; shift 2 ;;
+    --out) [ $# -ge 2 ] || usage; out=$2; shift 2 ;;
+    --yes) yes=yes; shift ;;
+    *) usage ;;
+    esac
+done
+fail() { echo "prepare: $*" >&2; exit 1; }
+for tool in python3 openssl curl sha1sum; do
+    command -v "$tool" >/dev/null || fail "$tool is needed"
+done
+
+if [ -z "$ipsw" ]; then
+    mkdir -p "$cache"
+    ipsw=$cache/$ipsw_name
+    if ! [ -s "$ipsw" ] || [ "$(sha1sum "$ipsw" | cut -d' ' -f1)" != "$ipsw_sha1" ]; then
+        if [ "$yes" = no ]; then
+            [ -t 0 ] || fail "the IPSW is not in $cache; run again with --yes to download it (760 MB)"
+            printf 'Download the iPad1,1 iOS 5.1.1 restore image (760 MB) from\n  %s\n? [y/N] ' "$ipsw_url"
+            read -r answer
+            case "$answer" in y|Y|yes) ;; *) fail "nothing downloaded" ;; esac
+        fi
+        echo "==> Downloading the iPad1,1 iOS 5.1.1 restore image"
+        curl -fL -C - --retry 3 --progress-bar -o "$ipsw.part" "$ipsw_url" ||
+            fail "the download stopped; run this again to resume"
+        [ "$(sha1sum "$ipsw.part" | cut -d' ' -f1)" = "$ipsw_sha1" ] ||
+            { rm -f "$ipsw.part"; fail "the download does not have Apple's SHA-1"; }
+        mv "$ipsw.part" "$ipsw"
+    fi
+else
+    echo "==> Checking $ipsw"
+    [ "$(sha1sum "$ipsw" | cut -d' ' -f1)" = "$ipsw_sha1" ] || fail "$ipsw is not Apple's iPad1,1 5.1.1 restore image"
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# The iOS programs need Apple's linker to build, so the repository carries
+# them built. With that toolchain configured they are built here instead.
+[ ! -f local.conf ] || . ./local.conf
+programs=$root/ios/prebuilt
+if [ -n "${IOS_LD:-}" ] && [ -n "${LDID:-}" ]; then
+    echo "==> Building the iOS programs"
+    programs=$work/programs
+    scripts/build-ios-programs "$programs" > "$work/programs.log" 2>&1 || { cat "$work/programs.log" >&2; exit 1; }
+elif [ "$(cat ios/prebuilt/SOURCES)" != "$(scripts/ios-sources-digest)" ]; then
+    fail "ios/prebuilt is older than its sources; rebuild it with scripts/build-ios-programs"
+fi
+echo "==> Deriving Apple's boot files"
+python3 ios/bootchain/derive.py "$ipsw" "$programs" "$work/apple"
+
+version=$(cat VERSION)
+mkdir -p "$out"
+deb=$out/nerves-ipad1_1-$version.deb
+python3 scripts/make-package.py "$version" "$programs" "$work/apple" "$deb" > /dev/null
+echo "==> Ready: $deb"
+echo "    It contains Apple's code: keep it to yourself."
+echo "    Next: mix ipad1.install root@IPAD-ADDRESS (or scripts/install)"

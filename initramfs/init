@@ -1,0 +1,81 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# PID 1 of the initramfs. The trampoline has started this slot's kernel; this
+# script starts the flash server for the Nerves disk, puts the Wi-Fi firmware
+# in place and hands over to the root filesystem of the active slot.
+. /common.sh
+early_mounts
+usb0_up
+drain_serial
+
+k48nand id > "$nand_dir/id.log" 2>&1 || recovery "The flash did not identify; see $nand_dir/id.log."
+start_flash_server
+if ! wait_for_disk; then
+    log_server
+    kill "$server" 2>/dev/null
+    recovery "The flash server did not attach the Nerves disk; see $nand_dir/serve.log."
+fi
+grep -q '/dev/nbd0 = Nerves, .*read-write' "$nand_dir/serve.log" ||
+    say 'The Nerves disk is read-only this time: iOS left its flash in a state the server does not know.'
+log_server
+
+# The driver asks for a partition scan when the size is set, before the
+# server connects (/sys/block/nbd0/pid then exists), and an open in between
+# spends it on an unreadable disk: so the table is read again once the
+# server is connected. The scan goes through the server: a few seconds here.
+tries=0
+while [ ! -e "${disk}p2" ] && [ "$tries" -lt 60 ]; do
+    tries=$((tries + 1))
+    [ ! -e "/sys/block/${disk#/dev/}/pid" ] || blockdev --rereadpt "$disk" 2>/dev/null
+    usleep 500000
+done
+if [ ! -e "${disk}p1" ] || [ ! -e "${disk}p2" ]; then
+    say "partitions: $(grep nbd /proc/partitions)"
+    tail -n 3 "$nand_dir/serve.log" | while read -r line; do say "server: $line"; done
+    log_server
+    recovery 'The Nerves disk has no partitions.'
+fi
+
+# The helper on iOS chose the slot and started its boot image; the firmware
+# environment names it.
+slot=$(fw_printenv -n nerves_fw_active 2>/dev/null) || slot=
+case "$slot" in
+a) root=${disk}p1 ;;
+b) root=${disk}p2 ;;
+*) recovery 'The firmware environment names no active slot.' ;;
+esac
+
+# ipad1_deadman=N in the firmware environment restarts the machine N seconds
+# from now whatever happens next: a way back to iOS from a trial that may end
+# up unreachable. It applies to every start until the variable is removed.
+# Killing its "sleep N" process cancels it for this start.
+deadman=$(fw_printenv -n ipad1_deadman 2>/dev/null) || deadman=
+case "$deadman" in
+'' | *[!0-9]*) deadman= ;;
+*) ( exec 3> /proc/sysrq-trigger; sleep "$deadman" && echo b >&3 ) & ;;
+esac
+
+mount -t squashfs -o ro "$root" /mnt || recovery "The root filesystem of slot $slot did not mount."
+[ -x /mnt/sbin/init ] || recovery "The root filesystem of slot $slot has no init."
+
+# Apple's Wi-Fi firmware, which the helper on iOS copies into the disk's
+# firmware region, over the root filesystem's /lib/firmware/brcm. Without it
+# Nerves starts without Wi-Fi.
+if mount -t tmpfs -o mode=0755,nosuid,nodev,size=2m brcm /mnt/lib/firmware/brcm; then
+    nwf1 "$disk" /mnt/lib/firmware/brcm 2> /run/nwf1.log || {
+        say "No Wi-Fi firmware: $(cat /run/nwf1.log)"
+        umount /mnt/lib/firmware/brcm
+    }
+else
+    say 'No Wi-Fi firmware: the root filesystem has no /lib/firmware/brcm.'
+fi
+
+# The root filesystem's pre-run script takes over draining the serial port.
+hand_over_serial
+mount -o move /run /mnt/run
+# The deadman's shell keeps /proc/sysrq-trigger open, and the flash server
+# may keep files of /proc or /sys open.
+umount /sys 2>/dev/null || umount -l /sys
+umount /proc 2>/dev/null || umount -l /proc
+mount -o move /dev /mnt/dev
+exec switch_root -c /dev/console /mnt /sbin/init

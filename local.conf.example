@@ -1,0 +1,8 @@
+# Only needed to rebuild the launcher's iOS programs (scripts/build-ios-programs).
+# Copy to local.conf and adjust. scripts/prepare also uses these when set,
+# instead of the programs in ios/prebuilt.
+
+# ld64 for arm-apple-darwin, from cctools-port
+IOS_LD=$HOME/cctools/bin/arm-apple-darwin11-ld
+# ldid, for ad-hoc signing
+LDID=$HOME/bin/ldid

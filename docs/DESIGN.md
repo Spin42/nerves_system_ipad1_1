@@ -1,0 +1,139 @@
+# Design
+
+How Nerves starts and runs on an iPad1,1, and where each piece lives in this
+repository. The structure follows `nerves_system_ipad2_1`; the sections below
+say where the iPad 1 differs.
+
+## The boot chain
+
+The iPad's boot ROM and iBoot only start software signed by Apple, so Linux
+is started from a running, jailbroken iOS 5.1.1 (9B206):
+
+1. **The launcher** (`ios/app`) is a home-screen app. Opening it (at launch,
+   or back from the background) runs the root helper once; its button runs
+   it again when a start could not be made.
+2. **The helper** (`ios/helper`, setuid root) does what a boot loader would:
+   it reads the firmware environment on the Nerves disk, decides which slot
+   to start, reads that slot's boot image from the disk and checks its
+   SHA-256, and writes its payload to `/var/run/nerves-ipad1-payload.bin`.
+   It also keeps the Wi-Fi firmware region and the serial number on the disk
+   up to date (below). It then runs `k48ap-hold`.
+3. **k48ap-hold** (`ios/hold`) loads the payload, Apple's iBSS and iBEC
+   (from the 5.1.1 IPSW, patched) and a small stub into memory, schedules
+   real-time-clock wakes and puts iOS to sleep. On the wake the stub starts
+   iBSS, iBSS starts iBEC, and iBEC jumps to the payload at 0x40000000. The
+   helper runs it again (up to 5 times, 20 s apart) when it returns early:
+   just after iOS's own boot, iOS may be too busy to give it memory.
+4. **The payload** starts with a 4 KiB trampoline (`boot/trampoline.S`): it
+   turns the MMU and caches off, arms the watchdog, copies the initramfs to
+   `INITRD_PHYS` (0x48000000) and jumps to the zImage that follows it, whose
+   device tree is appended.
+5. **The initramfs** (`initramfs/init`) identifies the flash, starts the
+   flash server for the Nerves disk, mounts the active slot's root
+   filesystem and hands over to it.
+6. **erlinit** starts the Erlang VM, as on any Nerves system.
+
+A restart always goes through Apple's boot ROM, so it returns to iOS: the
+kernel cannot reset the A4, so its restart handler sets the watchdog to bite.
+
+Unlike the iPad 2, nothing is copied to the iOS System volume: k48ap-hold
+puts the payload in memory itself, so a kernel change costs no extra time.
+
+## The Nerves disk
+
+The LwVM partition named `Nerves` (1 GiB). Linux sees it as `/dev/nbd0`
+(served by `k48yaftl`, below) with partitions `nbd0p1` to `nbd0p3`; iOS sees
+it as `/dev/rdisk0s1sN`, N found by name in the LwVM table. In 512-byte
+blocks, as in `fwup_include/fwup-common.conf`:
+
+| Offset | Size | Contents |
+|---|---|---|
+| 0 | 1 block | MBR, never rewritten after installation |
+| 1 MiB | 128 KiB | firmware environment, in U-Boot's format |
+| 1 MiB + 128 KiB | 768 KiB | Wi-Fi firmware region (written by the helper) |
+| 2 MiB | up to 32 MiB | boot image of slot A (no filesystem) |
+| 34 MiB | up to 32 MiB | boot image of slot B |
+| 66 MiB | 192 MiB | partition 1: root filesystem A (squashfs) |
+| 258 MiB | 192 MiB | partition 2: root filesystem B |
+| 450 MiB | 574 MiB | partition 3: application data (ext4, `/root`) |
+
+### A slot's boot image
+
+`boot/make-boot-image.py` builds `boot.img` when the system is built:
+
+- a 512-byte header: `NIPB`, format version 1, payload length (u32 LE),
+  SHA-256 of the payload, zeros (the iPad 2's header);
+- the payload, at most 8 MiB (k48ap-hold's limit, and iBEC's): the
+  trampoline (4096 bytes, its last 16 bytes a little header: `IRD1`, the
+  initramfs's offset in the payload, its length, 0), the zImage with the
+  device tree appended, padding to 4 KiB, the initramfs (gzip cpio). The
+  device tree's `/chosen` `linux,initrd-start` and `-end` are set to
+  `INITRD_PHYS` and `INITRD_PHYS + length`.
+
+The helper hands the payload to k48ap-hold unchanged.
+
+### The firmware environment
+
+The variables, as on the iPad 2 except for the board prefix:
+
+| Variable | Meaning |
+|---|---|
+| `nerves_fw_active` | `a` or `b`: the slot to start |
+| `<slot>.nerves_fw_validated` | `1` once that slot's firmware has declared itself good |
+| `nerves_fw_booted` | `0` after an upgrade, `1` once the upgraded slot has been started |
+| `<slot>.ipad1_boot_block` | where that slot's boot image starts on the disk |
+| `nerves_serial_number` | the iPad's serial number, written by the helper |
+| `ipad1_deadman` | optional: restart this many seconds after the initramfs starts |
+
+The trial and revert rule is the iPad 2's (`ios/lib/slot.c`).
+
+### The Wi-Fi firmware region
+
+Apple's BCM4329 firmware and NVRAM may not be shipped. The helper copies
+them from iOS (`/usr/share/firmware/wifi/4329b1/`) into the region at
+1 MiB + 128 KiB, when the region does not already hold the same files:
+
+    offset 0   "NWF1"
+           4   u32 LE: number of files (at most 8)
+           8   u32 LE: total length of the region's used part
+          12   u32 LE: CRC-32 (as the environment's) of bytes 16..used
+          16   per file: 32-byte NUL-padded name, u32 LE length, data,
+               padding to 4 bytes
+
+with the names Linux expects: `brcmfmac4329-sdio.bin` and
+`brcmfmac4329-sdio.txt`. The NVRAM gets a `macaddr=` line when it has none
+(the iPad's own Wi-Fi address, from iOS). The initramfs reads the region
+from `/dev/nbd0`, checks it, and puts the files in a tmpfs that it mounts
+over the new root's `/lib/firmware/brcm` before switch_root. brcmfmac is a
+module, loaded once Nerves runs.
+
+## The flash: k48yaftl over NBD
+
+The iPad 1's flash is raw NAND behind Apple's VSVFL, YAFTL and LwVM. The
+package `packages/k48-nand` builds `k48nand` (identification, the reader)
+and `k48yaftl` (YAFTL writer, garbage collector, NBD server), from
+`src/` (ports of Project Cascadia's iPad 2 tools to the A4 and iOS 5.1.1).
+The initramfs runs:
+
+    k48nand id
+    setsid k48yaftl serve Nerves:rw &      # /dev/nbd0 = the Nerves disk
+
+and the server keeps running after switch_root, in a session of its own,
+locked in memory and out of the OOM killer's reach. Every write is
+programmed and read back before it is acknowledged; nothing is cached.
+`/run/k48nand` (a tmpfs carried into the new root) holds the NAND tools'
+bus locks, so no second tool can reset the bus under the server.
+
+The server is a userspace process, so erlinit's final kill at shutdown ends
+it: anything not yet written by then is lost. `rootfs_overlay` makes the
+shutdown sync and remount the application partition read-only first.
+
+The kernel needs `CONFIG_BLK_DEV_NBD=y` with `nbd.max_part=4` on the
+command line, so that the MBR's partitions appear as `nbd0p1`..`nbd0p3`.
+
+## What is specific to one iPad
+
+As on the iPad 2: the Nerves partition is found by name; the serial number
+is read on each iPad. Fixed: the model and iOS build (iPad1,1, 9B206), the
+1 GiB partition, the flash geometry (k48nand identifies it and refuses
+another), and the USB network addresses (from `dts/k48ap.dts`).

@@ -1,0 +1,14 @@
+# Applets the initramfs and the pre-run script need on top of the Nerves
+# defaults. The initramfs takes BusyBox from the target directory.
+CONFIG_SWITCH_ROOT=y
+CONFIG_HEAD=y
+CONFIG_WC=y
+CONFIG_SETSID=y
+CONFIG_CTTYHACK=y
+CONFIG_SYNC=y
+CONFIG_USLEEP=y
+CONFIG_CP=y
+CONFIG_ASH_TEST=y
+CONFIG_ASH_ECHO=y
+CONFIG_ASH_PRINTF=y
+CONFIG_BLOCKDEV=y

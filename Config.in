@@ -1,0 +1,6 @@
+# Project-specific Buildroot packages.
+menu "iPad 1 packages"
+
+source "$NERVES_DEFCONFIG_DIR/packages/k48-nand/Config.in"
+
+endmenu

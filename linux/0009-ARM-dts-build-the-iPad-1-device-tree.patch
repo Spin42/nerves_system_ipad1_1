@@ -1,0 +1,13 @@
+Subject: [PATCH 9/9] ARM: dts: build the iPad 1 device tree
+
+Buildroot copies the board's k48ap.dts into arch/arm/boot/dts; this gives
+it a rule there.
+---
+diff --git a/arch/arm/boot/dts/Makefile b/arch/arm/boot/dts/Makefile
+--- a/arch/arm/boot/dts/Makefile
++++ b/arch/arm/boot/dts/Makefile
+@@ -39,3 +39,4 @@
+ subdir-y += vt8500
+ subdir-y += xen
+ subdir-y += xilinx
++dtb-$(CONFIG_CLKSRC_S5L8930X) += k48ap.dtb

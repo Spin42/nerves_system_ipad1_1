@@ -1,0 +1,7 @@
+config BR2_PACKAGE_K48_NAND
+	bool "k48-nand"
+	help
+	  Tools for the raw NAND of the iPad1,1 (K48AP, Apple A4) through
+	  iOS 5's VSVFL, YAFTL and LwVM formats: k48nand identifies the
+	  flash and reads it, k48yaftl serves LwVM partitions as NBD
+	  devices and writes the Nerves partition through iOS's FTL.

@@ -1,0 +1,7 @@
+This project is experimental and under development. Installing it takes
+1 GiB of the iPad's flash for Nerves (renaming a 1 GiB partition named
+Linux, or shrinking the Data partition) and writes to the internal flash
+with a driver that was reverse engineered. It may lose data or leave the
+iPad needing a restore. It comes with no warranty, and its authors are not
+responsible for what happens to your iPad or your data. Back the iPad up
+first.

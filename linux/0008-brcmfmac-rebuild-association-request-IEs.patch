@@ -1,0 +1,78 @@
+Subject: [PATCH 8/9] wifi: brcmfmac: fill in the association request IEs
+
+Apple's BCM4329 firmware does not report the IEs of its association
+request; wpa_supplicant needs them to finish the handshake.
+---
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -6297,6 +6297,61 @@
+ 		  priority[4], priority[5], priority[6], priority[7]);
+ }
+ 
++/* Whether BUF is a well-formed run of IEs that holds an RSN or WPA IE. */
++static bool brcmf_ies_have_rsn(const u8 *buf, u32 len)
++{
++	const struct element *elem;
++	bool rsn = false;
++
++	for_each_element(elem, buf, len) {
++		if (elem->id == WLAN_EID_RSN ||
++		    (elem->id == WLAN_EID_VENDOR_SPECIFIC && elem->datalen >= 4 &&
++		     !memcmp(elem->data, "\x00\x50\xf2\x01", 4)))
++			rsn = true;
++	}
++	return rsn && for_each_element_completed(elem, buf, len);
++}
++
++/*
++ * wpa_supplicant copies the RSN IE of the association request into message
++ * 2/4 of the 4-way handshake; an AP ignores a message 2/4 without it. Old
++ * firmware, Apple's BCM4329 build of the iPad 1 (4.221.54) among them, may
++ * put the request's fixed fields (capability and listen interval, plus the
++ * current AP for a reassociation) before the IEs. Find the IEs past them;
++ * when there is no usable RSN IE, report none, so that wpa_supplicant keeps
++ * the one it asked for.
++ */
++static void brcmf_fixup_assoc_req_ies(struct brcmf_cfg80211_connect_info *ci)
++{
++	static const u32 skip[] = { 0, 4, 10 };
++	static unsigned int logged;
++	unsigned int i;
++
++	if (!ci->req_ie_len)
++		return;
++	for (i = 0; i < ARRAY_SIZE(skip); i++)
++		if (ci->req_ie_len > skip[i] &&
++		    brcmf_ies_have_rsn(ci->req_ie + skip[i],
++				       ci->req_ie_len - skip[i]))
++			break;
++	if (logged < 4) {
++		logged++;
++		brcmf_info("assoc req IEs, %u bytes: %*ph%s; %s\n",
++			   ci->req_ie_len, (int)min_t(u32, ci->req_ie_len, 32),
++			   ci->req_ie, ci->req_ie_len > 32 ? " ..." : "",
++			   i == ARRAY_SIZE(skip) ? "no RSN IE, none reported" :
++			   skip[i] ? "IEs after fixed fields" : "as given");
++	}
++	if (i == ARRAY_SIZE(skip)) {
++		kfree(ci->req_ie);
++		ci->req_ie = NULL;
++		ci->req_ie_len = 0;
++	} else if (skip[i]) {
++		ci->req_ie_len -= skip[i];
++		memmove(ci->req_ie, ci->req_ie + skip[i], ci->req_ie_len);
++	}
++}
++
+ static s32 brcmf_get_assoc_ies(struct brcmf_cfg80211_info *cfg,
+ 			       struct brcmf_if *ifp)
+ {
+@@ -6339,6 +6394,7 @@
+ 			    GFP_KERNEL);
+ 		if (!conn_info->req_ie)
+ 			conn_info->req_ie_len = 0;
++		brcmf_fixup_assoc_req_ies(conn_info);
+ 	} else {
+ 		conn_info->req_ie_len = 0;
+ 		conn_info->req_ie = NULL;

@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Build the launcher's iOS programs, k48ap-hold, the wake stub, the boot
+# chain's two hooks and the icons into ios/prebuilt. Only needed after
+# changing them: scripts/prepare uses ios/prebuilt as it is.
+#
+# Needs an armv7 iOS linker, which only Apple's ld64 provides on Linux
+# (https://github.com/tpoechtrager/cctools-port), ldid
+# (https://github.com/ProcursusTeam/ldid), clang, an ARM GNU toolchain for
+# the bare-metal parts (CROSS_COMPILE, default arm-linux-gnueabihf-),
+# rsvg-convert and Pillow.
+#
+#   IOS_LD=.../arm-apple-darwin11-ld LDID=.../ldid scripts/build-ios-programs [OUT]
+#
+# iOS 5's SDK is not used: the programs are plain C with their own extern
+# declarations, linked against link-only stubs of the iPad's libraries, and
+# start at ios/lib/start.s (iOS 5 executables have no crt1). The A4 has no
+# divide instruction and no division helper is linked: a variable division
+# shows up here as an undefined symbol.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+[ ! -f local.conf ] || . ./local.conf
+: "${IOS_LD:?set IOS_LD to an arm-apple-darwin ld64}"
+: "${LDID:?set LDID to ldid}"
+cross=${CROSS_COMPILE:-arm-linux-gnueabihf-}
+for tool in clang rsvg-convert python3 "${cross}gcc" "${cross}objcopy"; do
+    command -v "$tool" >/dev/null || { echo "missing $tool" >&2; exit 1; }
+done
+out=${1:-$root/ios/prebuilt}
+b=$(mktemp -d)
+trap 'rm -rf "$b"' EXIT
+mkdir -p "$b/stubs" "$out"
+target=(-target armv7-apple-ios5.0 -marm)
+cc=(clang "${target[@]}" -Os -Wall -Wextra -Werror -fno-stack-protector -fno-builtin)
+ld=("$IOS_LD" -arch armv7 -iphoneos_version_min 5.0)
+# ld64 warns about a framework search path that does not exist on Linux.
+link() { "${ld[@]}" "$@" 2> >(grep -v -E "deprecated|directory not found for option" >&2); }
+# Legacy-iOS-Kit's ldid carries its libraries next to it.
+ldid() {
+    local lib
+    lib=$(dirname "$LDID")/lib
+    if [ -d "$lib" ]; then LD_LIBRARY_PATH=$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} "$LDID" "$@"; else "$LDID" "$@"; fi
+}
+
+# Link-only import stubs; the real libraries are the ones on the iPad.
+stub() {
+    local name=$1 install=$2; shift 2
+    : > "$b/stubs/$name.s"
+    for symbol in "$@"; do printf '.p2align 2\n.globl %s\n%s:\n.long 0\n' "$symbol" "$symbol" >> "$b/stubs/$name.s"; done
+    clang "${target[@]}" -c "$b/stubs/$name.s" -o "$b/stubs/$name.o"
+    link -dylib -install_name "$install" "$b/stubs/$name.o" -o "$b/stubs/$name.dylib"
+}
+stub libSystem /usr/lib/libSystem.B.dylib _read _write _lseek _unlink _sleep _waitpid _fork _execve __exit _exit \
+    _malloc _free _memcmp _memcpy _memset _bzero _strcmp _CC_SHA256 _sysctlbyname _setgid _setuid _getuid _open \
+    _dup2 _close _setsid _signal _sync _printf _fflush _pread _pwrite _fsync _ioctl _fsctl _strtoul _atoi \
+    _arc4random _arc4random_buf ___error _getifaddrs _freeifaddrs _mach_task_self_ _task_for_pid _vm_allocate \
+    _vm_deallocate _vm_read_overwrite _vm_read _vm_write _vm_region_recurse_64 _mlock _munlock dyld_stub_binder
+stub libobjc /usr/lib/libobjc.A.dylib _objc_getClass _objc_allocateClassPair _objc_registerClassPair \
+    _class_addMethod _sel_registerName _objc_msgSend _objc_msgSend_stret
+stub UIKit /System/Library/Frameworks/UIKit.framework/UIKit _UIApplicationMain
+stub IOKit /System/Library/Frameworks/IOKit.framework/Versions/A/IOKit _IOPMSchedulePowerEvent \
+    _IOPMFindPowerManagement _IOPMSleepSystem _IOServiceMatching _IOServiceGetMatchingService \
+    _IORegistryEntryCreateCFProperty _IOObjectRelease
+stub CoreFoundation /System/Library/Frameworks/CoreFoundation.framework/CoreFoundation \
+    _CFDateCreate _CFAbsoluteTimeGetCurrent _CFStringCreateWithCString _CFGetTypeID _CFStringGetTypeID \
+    _CFStringGetCString _CFRelease
+clang "${target[@]}" -c ios/lib/start.s -o "$b/start.o"
+program() { # output, objects and libraries...
+    local output=$1; shift
+    link -pie -e start "$b/start.o" "$@" -o "$output"
+}
+
+# k48ap-hold reads the kernel through task_for_pid 0.
+"${cc[@]}" -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast -ffreestanding -c ios/hold/k48ap-hold.c \
+    -o "$b/k48ap-hold.o"
+program "$out/k48ap-hold" "$b/k48ap-hold.o" "$b/stubs/libSystem.dylib" "$b/stubs/IOKit.dylib" \
+    "$b/stubs/CoreFoundation.dylib"
+ldid -S"$root/ios/hold/entitlements.plist" "$out/k48ap-hold"
+
+# The bare-metal parts: the wake stub (position independent, its page table
+# appended at offset 256 at run time) and the hooks ios/bootchain/derive.py
+# puts into Apple's iBSS and iBEC, each linked at the address it runs at.
+bare() { # name, source, text address, extra linker options...
+    local name=$1 source=$2 text=$3; shift 3
+    "${cross}gcc" -nostdlib -static -no-pie -Wl,-Ttext="$text" -Wl,--build-id=none -Wl,-z,noexecstack "$@" \
+        -o "$b/$name.elf" "$source"
+    "${cross}objcopy" -O binary "$b/$name.elf" "$out/$name.bin"
+}
+bare stub ios/hold/stub.S 0
+[ "$(stat -c%s "$out/stub.bin")" = 256 ] || { echo "the stub is not 256 bytes" >&2; exit 1; }
+bare ibss-chain ios/bootchain/ibss-chain.S 0x840008f0 -Wl,--defsym=ibss_target=0x41000000
+bare ibec-autoboot ios/bootchain/ibec-autoboot.S 0x5ff00eb4
+
+# The helper checks the files k48ap-hold uses against these sizes and hashes.
+{
+    echo 'static const struct asset assets[] = {'
+    {
+        grep -v '^#' ios/bootchain/expected.txt
+        for name in k48ap-hold stub.bin; do
+            echo "/usr/local/nerves-ipad1/$name $(stat -c%s "$out/$name") $(sha256sum "$out/$name" | cut -d' ' -f1)"
+        done
+    } | while read -r path size digest; do
+        printf '{"%s",%s,{%s}},\n' "$path" "$size" "$(echo "$digest" | sed 's/../0x&,/g')"
+    done
+    echo '};'
+} > "$b/assets.h"
+
+build() { "${cc[@]}" -I"$b" -Iios/partition -Iios/lib -c "$2" -o "$b/$1.o"; }
+build Nerves ios/app/Nerves.c
+build partition ios/partition/nerves-partition.c
+build gpt_plan ios/partition/gpt_plan.c
+build helper ios/helper/helper.c
+for unit in uboot_env slot bootimage wifi_region; do build "$unit" "ios/lib/$unit.c"; done
+program "$out/Nerves" "$b/Nerves.o" "$b/stubs/libSystem.dylib" "$b/stubs/libobjc.dylib" "$b/stubs/UIKit.dylib"
+program "$out/nerves-ipad1-helper" "$b/helper.o" "$b/gpt_plan.o" "$b/uboot_env.o" "$b/slot.o" "$b/bootimage.o" \
+    "$b/wifi_region.o" "$b/stubs/libSystem.dylib" "$b/stubs/IOKit.dylib" "$b/stubs/CoreFoundation.dylib"
+program "$out/nerves-partition" "$b/partition.o" "$b/gpt_plan.o" "$b/stubs/libSystem.dylib"
+for binary in Nerves nerves-ipad1-helper nerves-partition; do ldid -S "$out/$binary"; done
+
+# Icons: the unmodified (white) Nerves logo on a plain dark background; the
+# iPad 1's home screen uses 72 x 72.
+python3 - "$b" "$out" <<'PY'
+import subprocess, sys
+from pathlib import Path
+from PIL import Image
+work, out = Path(sys.argv[1]), Path(sys.argv[2])
+def render(width):
+    png = work / f"logo-{width}.png"
+    subprocess.run(["rsvg-convert", "-w", str(width), "ios/assets/nerves.svg", "-o", str(png)], check=True)
+    return Image.open(png).convert("RGBA")
+canvas = Image.new("RGBA", (72, 72), (18, 34, 52, 255))
+logo = render(int(72 * 0.62))
+canvas.alpha_composite(logo, ((72 - logo.width) // 2, (72 - logo.height) // 2))
+canvas.convert("RGB").save(out / "Icon-72.png", optimize=True)
+render(440).save(out / "logo.png", optimize=True)
+PY
+echo "$(scripts/ios-sources-digest)" > "$out/SOURCES"
+(cd "$out" && sha256sum Nerves nerves-ipad1-helper nerves-partition k48ap-hold stub.bin ibss-chain.bin \
+    ibec-autoboot.bin Icon-72.png logo.png)

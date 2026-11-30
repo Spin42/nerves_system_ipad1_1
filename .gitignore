@@ -1,0 +1,10 @@
+build/
+local.conf
+_build/
+deps/
+.nerves/
+*.fw
+*.log
+*.tar.gz
+__pycache__/
+doc/

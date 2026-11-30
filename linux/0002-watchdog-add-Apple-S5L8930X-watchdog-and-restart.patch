@@ -1,0 +1,188 @@
+Subject: [PATCH 2/9] watchdog: add the Apple S5L8930X (A4) watchdog and restart
+
+Registers a watchdog device on the A4's watchdog block and restarts the
+machine through its bite, the only reset the kernel has on the A4. A
+ping moves the bite compare; the counter is never written.
+---
+diff --git a/drivers/watchdog/Kconfig b/drivers/watchdog/Kconfig
+--- a/drivers/watchdog/Kconfig
++++ b/drivers/watchdog/Kconfig
+@@ -1093,6 +1093,15 @@
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called sunplus_wdt.
+ 
++config S5L8930X_WATCHDOG
++	bool "Apple S5L8930X (A4) watchdog and restart"
++	depends on ARM && OF
++	select WATCHDOG_CORE
++	help
++	  The watchdog block of the Apple A4, used by the iPad 1. It also
++	  provides the restart handler: the kernel has no other way to
++	  reset the A4.
++
+ # X86 (i386 + ia64 + x86_64) Architecture
+ 
+ config ACQUIRE_WDT
+diff --git a/drivers/watchdog/Makefile b/drivers/watchdog/Makefile
+--- a/drivers/watchdog/Makefile
++++ b/drivers/watchdog/Makefile
+@@ -238,3 +238,4 @@
+ obj-$(CONFIG_RAVE_SP_WATCHDOG) += rave-sp-wdt.o
+ obj-$(CONFIG_STPMIC1_WATCHDOG) += stpmic1_wdt.o
+ obj-$(CONFIG_SL28CPLD_WATCHDOG) += sl28cpld_wdt.o
++obj-$(CONFIG_S5L8930X_WATCHDOG) += s5l8930x_wdt.o
+diff --git a/drivers/watchdog/s5l8930x_wdt.c b/drivers/watchdog/s5l8930x_wdt.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/watchdog/s5l8930x_wdt.c
+@@ -0,0 +1,150 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Watchdog and restart on the Apple S5L8930X (A4) watchdog block, the same
++ * "wdt v1" block as the A5's: a 24 MHz counter (+0x0), a bite compare
++ * (+0x4) and a control register (+0xc) whose bit 2 resets the SoC when the
++ * counter reaches the compare.
++ *
++ * The counter is never written. A ping moves the bite compare ahead of the
++ * counter instead. The compare is 32 bits wide, which bounds the timeout
++ * to 178.9 s.
++ *
++ * The kernel has no other way to reset the A4, so a restart is the bite a
++ * millisecond from now. Apple's boot ROM then starts iOS again.
++ */
++#include <linux/delay.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/notifier.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/reboot.h>
++#include <linux/watchdog.h>
++
++#define WDT_CUR_TIME		0x00
++#define WDT_BITE_TIME		0x04
++#define WDT_CTRL		0x0c
++#define WDT_CTRL_RESET_EN	BIT(2)
++#define WDT_HZ			24000000U
++
++static void __iomem *wdt_base;
++
++static void s5l_wdt_bite_in(u32 ticks)
++{
++	writel(readl(wdt_base + WDT_CUR_TIME) + ticks, wdt_base + WDT_BITE_TIME);
++}
++
++static int s5l_wdt_ping(struct watchdog_device *wdd)
++{
++	s5l_wdt_bite_in(wdd->timeout * WDT_HZ);
++	return 0;
++}
++
++static int s5l_wdt_start(struct watchdog_device *wdd)
++{
++	s5l_wdt_ping(wdd);
++	writel(WDT_CTRL_RESET_EN, wdt_base + WDT_CTRL);
++	return 0;
++}
++
++static int s5l_wdt_stop(struct watchdog_device *wdd)
++{
++	writel(0, wdt_base + WDT_CTRL);
++	return 0;
++}
++
++static int s5l_wdt_set_timeout(struct watchdog_device *wdd, unsigned int timeout)
++{
++	wdd->timeout = timeout;
++	if (watchdog_active(wdd))
++		s5l_wdt_ping(wdd);
++	return 0;
++}
++
++static const struct watchdog_info s5l_wdt_info = {
++	.options = WDIOF_SETTIMEOUT | WDIOF_KEEPALIVEPING | WDIOF_MAGICCLOSE,
++	.identity = "Apple S5L8930X watchdog",
++};
++
++static const struct watchdog_ops s5l_wdt_ops = {
++	.owner = THIS_MODULE,
++	.start = s5l_wdt_start,
++	.stop = s5l_wdt_stop,
++	.ping = s5l_wdt_ping,
++	.set_timeout = s5l_wdt_set_timeout,
++};
++
++static struct watchdog_device s5l_wdt = {
++	.info = &s5l_wdt_info,
++	.ops = &s5l_wdt_ops,
++	.timeout = 60,
++	.min_timeout = 1,
++	.max_timeout = 170,
++};
++
++static int s5l_wdt_restart(struct sys_off_data *data)
++{
++	s5l_wdt_bite_in(WDT_HZ / 1000);
++	writel(WDT_CTRL_RESET_EN, wdt_base + WDT_CTRL);
++	(void)readl(wdt_base + WDT_CTRL);
++	mdelay(500);
++	pr_emerg("s5l8930x-wdt: the watchdog did not reset the machine\n");
++	return NOTIFY_DONE;
++}
++
++/*
++ * A restart runs every driver's shutdown first, and one that hangs would
++ * leave the machine dead until someone holds the buttons. The bite is armed
++ * 10 s ahead before any of that runs; the restart handler then brings it
++ * forward to 1 ms.
++ */
++static int s5l_wdt_reboot_notify(struct notifier_block *nb, unsigned long action, void *data)
++{
++	if (action == SYS_RESTART) {
++		s5l_wdt_bite_in(10 * WDT_HZ);
++		writel(WDT_CTRL_RESET_EN, wdt_base + WDT_CTRL);
++	}
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block s5l_wdt_reboot_nb = {
++	.notifier_call = s5l_wdt_reboot_notify,
++	.priority = INT_MAX,
++};
++
++static int __init s5l_wdt_init(void)
++{
++	struct sys_off_handler *h;
++	struct device_node *np;
++	int rc;
++
++	np = of_find_compatible_node(NULL, NULL, "apple,s5l8930x-wdt");
++	if (!np)
++		return 0;
++	wdt_base = of_iomap(np, 0);
++	of_node_put(np);
++	if (!wdt_base)
++		return -ENOMEM;
++
++	register_reboot_notifier(&s5l_wdt_reboot_nb);
++	h = register_sys_off_handler(SYS_OFF_MODE_RESTART, SYS_OFF_PRIO_DEFAULT,
++				     s5l_wdt_restart, NULL);
++	if (IS_ERR(h))
++		pr_err("s5l8930x-wdt: no restart handler: %ld\n", PTR_ERR(h));
++
++	/*
++	 * The boot trampoline arms the bite, and so does a restart. The
++	 * watchdog is reported as running so that the core pings it until
++	 * userspace opens it.
++	 */
++	if (readl(wdt_base + WDT_CTRL) & WDT_CTRL_RESET_EN) {
++		s5l_wdt_ping(&s5l_wdt);
++		set_bit(WDOG_HW_RUNNING, &s5l_wdt.status);
++	}
++	rc = watchdog_register_device(&s5l_wdt);
++	if (rc)
++		pr_err("s5l8930x-wdt: registration failed: %d\n", rc);
++	return 0;
++}
++device_initcall(s5l_wdt_init);

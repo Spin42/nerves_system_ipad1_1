@@ -1,0 +1,8 @@
+#!/bin/sh
+# The Nerves partition is made by scripts/install, with nerves-partition,
+# which asks for a restart of the iPad when it changed the partition table.
+chown root:wheel /usr/libexec/nerves-ipad1-helper
+chmod 4755 /usr/libexec/nerves-ipad1-helper
+sync
+su -c /usr/bin/uicache mobile || true
+exit 0

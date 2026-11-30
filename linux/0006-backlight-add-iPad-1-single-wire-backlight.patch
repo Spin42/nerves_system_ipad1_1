@@ -1,0 +1,196 @@
+Subject: [PATCH 6/9] backlight: add the iPad 1 backlight on the A4 single-wire interface
+
+The iPad 1's backlight LED driver, whose current is set with one
+command over the A4's single-wire interface, as iBEC does it.
+---
+diff --git a/drivers/video/backlight/Kconfig b/drivers/video/backlight/Kconfig
+--- a/drivers/video/backlight/Kconfig
++++ b/drivers/video/backlight/Kconfig
+@@ -490,6 +490,13 @@
+ 	  If you have a LCD backlight adjustable by LED class driver, say Y
+ 	  to enable this driver.
+ 
++config BACKLIGHT_APPLE_SWI
++	tristate "iPad 1 backlight over the A4 single-wire interface"
++	depends on ARM && OF
++	help
++	  The iPad 1's backlight LED driver, commanded over the Apple A4's
++	  single-wire interface.
++
+ endif # BACKLIGHT_CLASS_DEVICE
+ 
+ endmenu
+diff --git a/drivers/video/backlight/Makefile b/drivers/video/backlight/Makefile
+--- a/drivers/video/backlight/Makefile
++++ b/drivers/video/backlight/Makefile
+@@ -60,3 +60,4 @@
+ obj-$(CONFIG_BACKLIGHT_ARCXCNN) 	+= arcxcnn_bl.o
+ obj-$(CONFIG_BACKLIGHT_RAVE_SP)		+= rave-sp-backlight.o
+ obj-$(CONFIG_BACKLIGHT_LED)		+= led_bl.o
++obj-$(CONFIG_BACKLIGHT_APPLE_SWI) += apple-swi-backlight.o
+diff --git a/drivers/video/backlight/apple-swi-backlight.c b/drivers/video/backlight/apple-swi-backlight.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/video/backlight/apple-swi-backlight.c
+@@ -0,0 +1,161 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The iPad 1's backlight: an LED driver commanded over the A4's single-wire
++ * interface (SWI, 0xbf600000), as iBEC does it (5.1.1, 0x5ff074f0 and
++ * 0x5ff0bda8).
++ *
++ * A command word is 0x80, an 11-bit level spread over bits 0-6 and 8-11,
++ * and a 3-bit command in bits 12-14. iBEC sets the LED current with
++ * command 1 ("command-iset" in the iOS device tree). The same interface
++ * carries other commands -- 6 is "command-vsel", a voltage -- so this driver
++ * only ever sends command 1, built from a level masked to 11 bits, and
++ * checks the command bits of every word before writing it.
++ *
++ *   SWI +0x00  clock divider and enable (iBEC: divider | 3); kept as iBEC
++ *              leaves it, and refused if not enabled
++ *   SWI +0x14  write 3 to send; bit 0 set while busy
++ *   SWI +0x18  command word
++ *
++ * GPIO 0x1403 ("backlight_enable") is high while the level is non-zero.
++ * The SWI's clock gate (0x3e) must be on, as iBEC leaves it.
++ * Nothing is sent at probe: the brightness stays as iBEC set it until one
++ * is written.
++ */
++#include <linux/backlight.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#define SWI_CTRL	0x00
++#define  SWI_CTRL_ON	0x3
++#define SWI_GO		0x14
++#define  SWI_GO_SEND	0x3
++#define  SWI_GO_BUSY	BIT(0)
++#define SWI_DATA	0x18
++
++#define CMD_SHIFT	12
++#define CMD_MASK	(7u << CMD_SHIFT)
++#define CMD_ISET	1u
++#define LEVEL_MAX	2047
++
++#define GPIO_LEVEL	BIT(0)	/* pin register: bit 0 is the output level */
++
++struct swi_bl {
++	struct device *dev;
++	void __iomem *swi;
++	void __iomem *gpio;	/* the pin register of GPIO 0x1403 */
++	void __iomem *gate;	/* the SWI's PMGR clock gate (0x3e) */
++	struct mutex lock;
++};
++
++static u32 swi_iset_word(unsigned int level)
++{
++	level &= LEVEL_MAX;
++	return CMD_ISET << CMD_SHIFT | 0x80 | (level & 0x7f) | ((level << 1) & 0xf00);
++}
++
++static int swi_bl_update(struct backlight_device *bd)
++{
++	struct swi_bl *b = bl_get_data(bd);
++	unsigned int level = backlight_get_brightness(bd);
++	u32 word = swi_iset_word(level), v;
++	int ret;
++
++	if (WARN_ON((word & CMD_MASK) != CMD_ISET << CMD_SHIFT))
++		return -EINVAL;
++
++	mutex_lock(&b->lock);
++	if ((readl(b->gate) & 0xff) != 0xff) {
++		dev_err(b->dev, "SWI clock gate off (%#x), not sending\n", readl(b->gate));
++		ret = -EIO;
++		goto out;
++	}
++	if ((readl(b->swi + SWI_CTRL) & SWI_CTRL_ON) != SWI_CTRL_ON) {
++		dev_err(b->dev, "SWI not set up (%#x), not sending\n", readl(b->swi + SWI_CTRL));
++		ret = -EIO;
++		goto out;
++	}
++	ret = readl_poll_timeout(b->swi + SWI_GO, v, !(v & SWI_GO_BUSY), 10, 10000);
++	if (ret)
++		goto out;
++	writel(word, b->swi + SWI_DATA);
++	writel(SWI_GO_SEND, b->swi + SWI_GO);
++	ret = readl_poll_timeout(b->swi + SWI_GO, v, !(v & SWI_GO_BUSY), 10, 10000);
++	if (ret) {
++		dev_err(b->dev, "SWI send timed out\n");
++		goto out;
++	}
++	v = readl(b->gpio);
++	writel(level ? v | GPIO_LEVEL : v & ~GPIO_LEVEL, b->gpio);
++out:
++	mutex_unlock(&b->lock);
++	return ret;
++}
++
++static const struct backlight_ops swi_bl_ops = {
++	.options = BL_CORE_SUSPENDRESUME,
++	.update_status = swi_bl_update,
++};
++
++static int swi_bl_probe(struct platform_device *pdev)
++{
++	struct backlight_properties props = {
++		.type = BACKLIGHT_RAW,
++		.max_brightness = LEVEL_MAX,
++		.brightness = LEVEL_MAX,	/* unknown: as iBEC left it */
++	};
++	struct backlight_device *bd;
++	struct resource *r;
++	struct swi_bl *b;
++
++	b = devm_kzalloc(&pdev->dev, sizeof(*b), GFP_KERNEL);
++	if (!b)
++		return -ENOMEM;
++	b->dev = &pdev->dev;
++	mutex_init(&b->lock);
++	b->swi = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(b->swi))
++		return PTR_ERR(b->swi);
++	/* The GPIO block has no driver yet; map only the one pin register. */
++	r = platform_get_resource(pdev, IORESOURCE_MEM, 1);
++	if (!r)
++		return -EINVAL;
++	b->gpio = devm_ioremap(&pdev->dev, r->start, resource_size(r));
++	if (!b->gpio)
++		return -ENOMEM;
++	/* The gate register lies in the PMGR block the timer driver maps. */
++	r = platform_get_resource(pdev, IORESOURCE_MEM, 2);
++	if (!r)
++		return -EINVAL;
++	b->gate = devm_ioremap(&pdev->dev, r->start, resource_size(r));
++	if (!b->gate)
++		return -ENOMEM;
++
++	dev_info(&pdev->dev, "SWI gate %#x, control %#x, backlight enable pin %#x\n",
++		 readl(b->gate), readl(b->swi + SWI_CTRL), readl(b->gpio));
++	bd = devm_backlight_device_register(&pdev->dev, "backlight", &pdev->dev, b,
++					    &swi_bl_ops, &props);
++	return PTR_ERR_OR_ZERO(bd);
++}
++
++static const struct of_device_id swi_bl_of_match[] = {
++	{ .compatible = "apple,s5l8930x-swi-backlight" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, swi_bl_of_match);
++
++static struct platform_driver swi_bl_driver = {
++	.probe = swi_bl_probe,
++	.driver = {
++		.name = "apple-swi-backlight",
++		.of_match_table = swi_bl_of_match,
++	},
++};
++module_platform_driver(swi_bl_driver);
++
++MODULE_DESCRIPTION("iPad 1 backlight over the A4 single-wire interface");
++MODULE_LICENSE("GPL");
