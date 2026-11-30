@@ -30,7 +30,7 @@
 		 * Apple's BCM4329 firmware the driver never sees its handshake
 		 * finish (iPad 2), so wpa_supplicant does it. nbd.max_part=4:
 		 * the partitions of the Nerves disk, /dev/nbd0p1 to p3. */
-		bootargs = "earlycon=s5l,0x82500000 keep_bootcon console=tty0 printk.devkmsg=on loglevel=4 lpj=5000000 g_cdc.dev_addr=02:4b:34:38:00:01 g_cdc.host_addr=02:4b:34:38:00:02 brcmfmac.feature_disable=0x2000 nbd.max_part=4";
+		bootargs = "earlycon=s5l,0x82500000 keep_bootcon console=tty0 printk.devkmsg=on loglevel=8 lpj=5000000 g_cdc.dev_addr=02:4b:34:38:00:01 g_cdc.host_addr=02:4b:34:38:00:02 brcmfmac.feature_disable=0x2000 nbd.max_part=4";
 
 		/* Set in each boot image by boot/make-boot-image.py: the
 		 * trampoline copies the initramfs to 0x48000000. */
