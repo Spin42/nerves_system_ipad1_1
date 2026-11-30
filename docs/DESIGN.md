@@ -130,6 +130,29 @@ shutdown sync and remount the application partition read-only first.
 
 The kernel needs `CONFIG_BLK_DEV_NBD=y` with `nbd.max_part=4` on the
 command line, so that the MBR's partitions appear as `nbd0p1`..`nbd0p3`.
+Three consequences of serving the disk this way:
+
+- **The MBR counts in 4 KiB units.** The server gives `/dev/nbd0` the flash
+  page as its logical block size, and Linux reads MBR entries in logical
+  blocks. `fwup-common.conf` divides the partitions' offsets and sizes by 8
+  for the `mbr` only; every `raw_write` stays in 512-byte blocks.
+- **The partition table is read again once the server is connected.** The
+  driver asks for a scan when the size is set, before the connection, and an
+  open in between spends it on a disk that cannot answer yet. The initramfs
+  runs `blockdev --rereadpt` once `/sys/block/nbd0/pid` exists.
+- **Shutdown.** erlinit has no hook between the VM's exit and its final
+  kill, so `erlinit.config` starts the VM through `ipad1-run`, which syncs
+  and remounts `/root` read-only once the VM exits. erlinit also mounts a
+  fresh tmpfs on `/run`; `ipad1-pre-run` bind-mounts the server's working
+  directory (the initramfs's `/run/k48nand`) back there, so the bus locks
+  stay shared.
+
+## The loader's memory
+
+k48ap-hold needs one free, 64 KiB-aligned, physically contiguous block for
+the stub that runs on the wake. It wires a pool of pages and looks for one
+in it: 48 MiB first, then 80 and 112 MiB, because a running iOS 5's free
+memory is often too fragmented for the smallest.
 
 ## What is specific to one iPad
 
