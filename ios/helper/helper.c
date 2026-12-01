@@ -7,6 +7,9 @@
  *          the Wi-Fi firmware region, stage the slot's payload and hand
  *          over to k48ap-hold (detached; its output goes to the log)
  *   flash  print the flash as iOS reports it, and whether it is supported
+ *   request print the one-shot request Linux left for the bootloader in the
+ *          firmware environment (ipad_boot_next, e.g. "bootloader") and
+ *          clear it; prints nothing when there is none
  *
  * Before it opens any disk, the helper checks that the flash is the one this
  * system supports (ios/lib/flash_profile.h): on any other it stops, having
@@ -340,7 +343,8 @@ int main(int argc, char **argv)
     long wifi;
     int booting, disk, error, child, log, input;
 
-    if (argc != 2 || (strcmp(argv[1], "check") && strcmp(argv[1], "boot") && strcmp(argv[1], "flash")))
+    if (argc != 2 || (strcmp(argv[1], "check") && strcmp(argv[1], "boot") && strcmp(argv[1], "flash") &&
+                      strcmp(argv[1], "request")))
         return 64;
     if (!strcmp(argv[1], "flash")) {
         int ok = flash_supported();
@@ -374,6 +378,18 @@ int main(int argc, char **argv)
     if (!uboot_env_valid(env, sizeof(env))) {
         say("No firmware is installed on the Nerves disk.");
         return 80;
+    }
+    if (!strcmp(argv[1], "request")) {
+        const char *next = uboot_env_get(env, sizeof(env), "ipad_boot_next");
+        if (!next || !next[0])
+            return 0;
+        say(next);
+        if (uboot_env_set(env, sizeof(env), "ipad_boot_next", "") ||
+            !write_checked(disk, env, sizeof(env), UBOOT_ENV_OFFSET)) {
+            say("The request could not be cleared from the firmware environment.");
+            return 84;
+        }
+        return 0;
     }
     memcpy(env_before, env, sizeof(env));
     serial_number();

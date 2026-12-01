@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Restart into the iPad bootloader (ipad-bootloader on iOS) instead of Linux,
+# once: the request goes into the firmware environment, which the launcher's
+# helper reads and clears on the way back through iOS. The next restart after
+# that starts Linux again.
+#
+# From Elixir: Nerves.Runtime.KV.put("ipad_boot_next", "bootloader") then
+# Nerves.Runtime.reboot().
+set -e
+fw_setenv ipad_boot_next bootloader
+sync
+exec reboot

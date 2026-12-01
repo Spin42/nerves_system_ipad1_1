@@ -84,6 +84,7 @@ The variables, as on the iPad 2 except for the board prefix:
 | `<slot>.ipad1_boot_block` | where that slot's boot image starts on the disk |
 | `nerves_serial_number` | the iPad's serial number, written by the helper |
 | `ipad1_deadman` | optional: restart this many seconds after the initramfs starts |
+| `ipad_boot_next` | a one-shot request for the iPad bootloader (`bootloader`: stay in iOS once instead of starting Linux), set by `reboot-bootloader`, read and cleared by the helper's `request` command |
 
 The trial and revert rule is the iPad 2's (`ios/lib/slot.c`).
 
