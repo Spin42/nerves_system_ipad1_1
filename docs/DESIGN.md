@@ -117,7 +117,7 @@ and `k48yaftl` (YAFTL writer, garbage collector, NBD server), from
 The initramfs runs:
 
     k48nand id
-    setsid k48yaftl serve Nerves:rw &      # /dev/nbd0 = the Nerves disk
+    setsid k48yaftl serve --carry Nerves:rw &   # /dev/nbd0 = the Nerves disk
 
 and the server keeps running after switch_root, in a session of its own,
 locked in memory and out of the OOM killer's reach. Every write is
@@ -128,6 +128,15 @@ bus locks, so no second tool can reset the bus under the server.
 The server is a userspace process, so erlinit's final kill at shutdown ends
 it: anything not yet written by then is lost. `rootfs_overlay` makes the
 shutdown sync and remount the application partition read-only first.
+
+`--carry`: k48ap-hold has iOS write its FTL context set just before the
+hand-over, so Linux starts on a set that describes the flash exactly. The
+server keeps that set current (new pages in iOS's open user block, iOS's
+per-block counts kept) and at the end writes the changed index pages and a
+new set, its last page last, so that iOS's next mount is a quick one
+(8 s from the kernel's start to launchd instead of 43 s for the full
+restore). Anything unexpected turns it off and leaves iOS's restore, as
+without it. The iPad1 project's `docs/NAND-QUICKMOUNT.md` has the details.
 
 The kernel needs `CONFIG_BLK_DEV_NBD=y` with `nbd.max_part=4` on the
 command line, so that the MBR's partitions appear as `nbd0p1`..`nbd0p3`.
@@ -143,7 +152,9 @@ Three consequences of serving the disk this way:
   runs `blockdev --rereadpt` once `/sys/block/nbd0/pid` exists.
 - **Shutdown.** erlinit has no hook between the VM's exit and its final
   kill, so `erlinit.config` starts the VM through `ipad1-run`, which syncs
-  and remounts `/root` read-only once the VM exits. erlinit also mounts a
+  and remounts `/root` read-only once the VM exits, then stops the server
+  (its pid in `serve.pid`) and waits for it: writing iOS's context takes
+  longer than erlinit's one second between SIGTERM and SIGKILL. erlinit also mounts a
   fresh tmpfs on `/run`; `ipad1-pre-run` bind-mounts the server's working
   directory (the initramfs's `/run/k48nand`) back there, so the bus locks
   stay shared.

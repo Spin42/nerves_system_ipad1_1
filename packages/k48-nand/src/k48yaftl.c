@@ -55,7 +55,7 @@
  *                                WRITES the LwVM table NEW to LPN 0 and its
  *                                backup LPN 4095, only if both hold OLD (or
  *                                NEW) now and NEW passes the check
- *   k48yaftl serve PART[:rw|:ro] ...
+ *   k48yaftl serve [--carry] PART[:rw|:ro] ...
  *                                /dev/nbd0.. for the named LwVM partitions
  *                                (System, Data, Linux, Nerves), read-only, or
  *                                for Linux and Nerves read-write: WRITES through
@@ -463,6 +463,7 @@ struct ctl {
     uint32_t sb, set_off, W, next, hdr_n;
     unsigned markers;           /* iOS's own markers found to follow the rule */
     int marked;
+    int changed;                /* what iOS changed after the set (ctx_after); -1 not known */
 };
 
 /* the decrypted page OFF of control superblock SB; its status */
@@ -502,50 +503,62 @@ static int marker_ok(uint32_t sb, uint32_t slot, uint32_t W)
 
 static int lv_chunk(uint32_t lpn, const char **name);
 
-/* What iOS wrote after its newest set, which its marker records: the pages of the
+/* What iOS changed after its newest set, which its marker records: the pages of the
  * set's open user and index blocks past the counts the set holds (header +0x0c/+0x66,
- * +0x14/+0x68), with the first few LPNs and their partitions, and the user superblocks
- * opened since (page 0 newer than W). */
-static void ctx_after(const struct ctl *C)
+ * +0x14/+0x68), with the first few LPNs and their partitions, the user superblocks opened
+ * since (page 0 newer than W), and the blocks erased though in use in the set (control
+ * superblocks aside: the slots manage them).  Their
+ * number, or -1 when it cannot be told (no superblock survey). */
+static int ctx_after(const struct ctl *C, int verbose)
 {
     static uint8_t hdr[MAX_PAGE];
     uint8_t m[META_BYTES];
+    int changes = 0;
     if (ctx_plain(C->sb, C->set_off, hdr, m) != 1)
-        return;
+        return -1;
     uint32_t blk[2] = { le32(hdr + 0x0c), le32(hdr + 0x14) };
     unsigned used[2] = { (unsigned)(hdr[0x66] | hdr[0x67] << 8), (unsigned)(hdr[0x68] | hdr[0x69] << 8) };
     for (int k = 0; k < 2; k++) {
         unsigned n = 0;
         if (blk[k] >= NSB || used[k] > NUSER)
-            continue;
-        printf("  after the set, %s block %u (%u pages in the set):", k ? "index" : "user", blk[k], used[k]);
+            return -1;
+        if (verbose)
+            printf("  after the set, %s block %u (%u pages in the set):", k ? "index" : "user", blk[k], used[k]);
         for (uint32_t off = used[k]; off < NUSER && yv_read(blk[k] * PPSB + off, ybuf, m, NULL) == 1; off++, n++)
-            if (n < 8) {
+            if (n < 8 && verbose) {
                 const char *name = "";
                 if (!k)
                     lv_chunk(le32(m), &name);
                 printf(" %s%x%s%s", k ? "toc " : "lpn ", le32(m), *name ? " " : "", name);
             }
-        printf("%s %u page(s)\n", n > 8 ? " ..." : "", n);
+        if (verbose)
+            printf("%s %u page(s)\n", n > 8 ? " ..." : "", n);
+        changes += (int)n;
     }
     unsigned newer = 0;
-    for (uint32_t sb = 0; sbinfo && sb < NSB; sb++)
+    if (!sbinfo)
+        return -1;
+    for (uint32_t sb = 0; sb < NSB; sb++)
         newer += sbinfo[sb].st == 1 && IS_USER(sbinfo[sb].type) && sbinfo[sb].usn > C->W;
-    if (sbinfo)
+    if (verbose)
         printf("  user superblocks opened after the set: %u\n", newer);
+    changes += (int)newer;
     /* the set's block statuses (page 10) against the flash: erased since, though not FREE */
     static uint8_t st10[MAX_PAGE];
     unsigned erased = 0, shown = 0;
     if (ctx_plain(C->sb, C->set_off + 10, st10, m) != 1)
-        return;
-    printf("  erased since the set, though not FREE in it:");
+        return -1;
+    if (verbose)
+        printf("  erased since the set, though not FREE in it:");
     for (uint32_t sb = 0; sb < NSB && sb < G.c->page; sb++)
-        if (st10[sb] != 0xff && yv_read(sb * PPSB, ybuf, m, NULL) == 2) {
+        if (st10[sb] != 0xff && !is_ctrl(sb) && yv_read(sb * PPSB, ybuf, m, NULL) == 2) {
             erased++;
-            if (shown++ < 8)
+            if (shown++ < 8 && verbose)
                 printf(" %u (status %02x)", sb, st10[sb]);
         }
-    printf("%s %u block(s)\n", erased > 8 ? " ..." : "", erased);
+    if (verbose)
+        printf("%s %u block(s)\n", erased > 8 ? " ..." : "", erased);
+    return changes + (int)erased;
 }
 
 static int ctl_find(struct ctl *C, int verbose)
@@ -642,8 +655,7 @@ static int ctl_find(struct ctl *C, int verbose)
     } else if (after >= PPSB) {
         return fprintf(stderr, "k48yaftl: no room for the marker after the set\n"), -1;
     }
-    if (verbose && C->marked)
-        ctx_after(C);
+    C->changed = C->marked ? ctx_after(C, verbose) : 0;
     if (verbose)
         printf("context: superblock %u, set at %u (%u pages, header +0x2c %u), W %08x; %s; next free page %u; %u "
                "marker(s) of iOS's match set page %u\n", C->sb, C->set_off, CTXN, C->hdr_n, C->W,
@@ -651,6 +663,9 @@ static int ctl_find(struct ctl *C, int verbose)
                          : "nothing after it (iOS would quick-mount it)", C->next, C->markers, marker_source());
     return 0;
 }
+
+#include "k48ctx.c"
+#include "k48carry.c"
 
 /* ---- checks against iOS's own pages (hardware) ---------------------------------------- */
 
@@ -688,6 +703,7 @@ struct yw {
     uint32_t usn, sb, off;              /* the open superblock */
     uint32_t toc[MAX_BTOC * MAX_PAGE / 4];
     int marked, open, verbose, dry, verify;
+    int carried;                        /* the open superblock is iOS's, continued (carry mode) */
     int gc, in_gc;                      /* the GC set up (gc_setup); copying now */
     uint32_t nfree, last_sb, newest[4]; /* the newest data superblocks, newest first */
     uint64_t pages, sbs, failed;
@@ -850,6 +866,24 @@ static int yw_mark(struct yw *y)
 static int yw_open(struct yw *y, uint32_t want)
 {
     uint32_t sb = NONE;
+    if (CY.on && !y->sbs && want == NONE) {     /* carry mode: iOS's open user block goes on */
+        if (yw_mark(y))
+            return -1;
+        carry_allow(CY.lub);
+        y->sb = CY.lub;
+        y->sbs++;
+        y->usn = y->base;
+        y->base += 16;
+        y->off = CY.lused;
+        y->open = 1;
+        y->carried = 1;
+        if (sbstate)
+            sbstate[y->sb] = SB_OPEN;
+        memset(y->toc, 0xff, sizeof(y->toc));
+        for (uint32_t i = 0; i < CY.lused; i++)
+            y->toc[i] = CY.X.utoc[i];
+        return 0;
+    }
     if (y->nfree <= yw_keep)
         return fprintf(stderr, "k48yaftl: only %u free superblocks (%u are kept for iOS): not taking one\n",
                        y->nfree, yw_keep), -1;
@@ -875,8 +909,10 @@ static int yw_open(struct yw *y, uint32_t want)
         return -1;
     if (!y->dry && yv_erase(sb))
         return -1;
+    carry_open(sb);
     y->sb = sb;
     y->sbs++;
+    y->carried = 0;
     y->usn = y->base;
     y->base += 16;
     y->off = 0;
@@ -892,6 +928,7 @@ static int yw_open(struct yw *y, uint32_t want)
 
 static void yw_give_up(struct yw *y)
 {
+    carry_off("a superblock was given up");
     if (sbstate)
         sbstate[y->sb] = SB_GIVEN_UP;
     y->open = 0;
@@ -906,7 +943,10 @@ static int yw_close(struct yw *y)
         return 0;                               /* partial: stays open, no BTOC */
     if (!y->dry) {
         btoc_encode(y->toc, NUSER, plain);
-        btoc_meta(meta, y->usn);                /* the superblock's pages all carry y->usn */
+        if (y->carried)                         /* iOS's block, opened before its last mount */
+            put_meta(meta, 0, 0, 0, T_BTOC);
+        else
+            btoc_meta(meta, y->usn);            /* the superblock's pages all carry y->usn */
         for (unsigned i = 0; i < NBTOC; i++) {
             uint32_t vpn = y->sb * PPSB + NUSER + i;
             aese_cbc(EK_META, yv_row(vpn), plain + i * G.c->page, enc, G.c->page);
@@ -966,6 +1006,7 @@ static int yw_put_enc(struct yw *y, uint32_t lpn, const uint8_t *plain, const ui
             return -1;
         }
         uint32_t old = l2v_get(lpn);
+        carry_put(lpn, vpn, raw != NULL);
         l2v_set(lpn, vpn);
         if (sbstate) {
             sbvalid[y->sb]++;
@@ -1169,6 +1210,7 @@ static int gc_one(struct yw *y, uint32_t v)
         }
     sbstate[v] = SB_NOT;
     sbvalid[v] = 0;
+    carry_erase(v);
     if (yv_erase(v))
         return -1;
     y->nfree++;
@@ -2028,9 +2070,11 @@ static int map_prealloc(const struct part *p)
 static int cmd_serve(char **argv, int argc)
 {
     static struct yexp ex[YEXP_MAX];
-    int nex = 0, want_rw = 0;
+    int nex = 0, want_rw = 0, carry = 0;
+    if (argc > 0 && !strcmp(argv[0], "--carry"))
+        carry = 1, argv++, argc--;
     if (argc < 1 || argc > YEXP_MAX)
-        return fprintf(stderr, "usage: k48yaftl serve PART[:rw|:ro] ... (1 to %d)\n", YEXP_MAX), 1;
+        return fprintf(stderr, "usage: k48yaftl serve [--carry] PART[:rw|:ro] ... (1 to %d)\n", YEXP_MAX), 1;
     if (yopen(1) || lv_read())
         return 1;
     for (int i = 0; i < argc; i++) {
@@ -2083,6 +2127,8 @@ static int cmd_serve(char **argv, int argc)
                 ex[i].rw = 0;
             want_rw = 0;
         }
+        if (want_rw && carry)
+            carry_start(&YW.C);
     }
     if (want_rw)
         gc_dirfd = open("/run/ios", O_RDONLY | O_DIRECTORY);
@@ -2138,8 +2184,13 @@ static int cmd_serve(char **argv, int argc)
     for (int i = 0; i < n_up; i++)
         if (ex[i].child > 0)
             waitpid(ex[i].child, NULL, 0);
-    if (want_rw)
+    if (want_rw) {
         yw_close(&YW);
+        if (CY.on && YW.sbs && !YW.open)
+            carry_off("the session ended on a full user block");
+        if (CY.on)
+            carry_commit(YW.sbs ? YW.sb : CY.lub, YW.sbs ? YW.off : CY.lused, YW.sbs ? YW.toc : CY.X.utoc, YW.base);
+    }
     fprintf(stderr, "k48yaftl: %llu MB read, %llu MB written: %llu pages in %llu superblock(s), %llu failure(s); "
             "%s\n", (unsigned long long)(yst_rd >> 20), (unsigned long long)(yst_wr >> 20),
             (unsigned long long)YW.pages, (unsigned long long)YW.sbs, (unsigned long long)YW.failed,
@@ -2281,7 +2332,7 @@ static void usage_y(void)
     fprintf(stderr, "usage: k48yaftl selftest | lwvm-check FILE [BLOCK] | ctl | inspect [SB...] |\n"
             "                pages SB [FROM [N [BYTES]]] | write-test START SEED [--dry] [--sb N] |\n"
             "                check START SEED | write-lpns START FILE [--expect OLD] [--dry] |\n"
-            "                lwvm-apply NEW OLD [--dry] | serve PART[:rw|:ro] ...\n"
+            "                lwvm-apply NEW OLD [--dry] | serve [--carry] PART[:rw|:ro] ...\n"
             "       serve: /dev/nbd0.. for LwVM partitions (System, Data, Linux, Nerves); :rw for Linux and Nerves only\n");
 }
 

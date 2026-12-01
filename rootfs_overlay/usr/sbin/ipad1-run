@@ -1,10 +1,14 @@
 #!/bin/sh
 # erlinit's alternate-exec program: runs its arguments (nbtty and the Erlang
-# VM), then syncs the application partition and remounts it read-only.
+# VM), then syncs the application partition, remounts it read-only, and
+# stops the flash server, waiting for it.
 #
 # The flash server behind every disk is a process, and erlinit stops every
 # process once the VM has exited, before it unmounts anything: what the
-# kernel still had to write would be lost. This runs between the two.
+# kernel still had to write would be lost. This runs between the two. The
+# server ends by writing iOS's FTL context (carry mode), which takes longer
+# than erlinit's one second between SIGTERM and SIGKILL. Once it has
+# stopped, no disk answers: what follows uses shell builtins only.
 #
 # Signals from the console are for the VM, not for this shell.
 trap : INT QUIT HUP
@@ -12,4 +16,12 @@ trap : INT QUIT HUP
 status=$?
 sync
 mount -o remount,ro /root 2>/dev/null
+pid=
+read -r pid < /run/k48nand/serve.pid 2>/dev/null
+if [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null; then
+    n=0 state=
+    while [ "$n" -lt 3000000 ] && read -r _ _ state _ < "/proc/$pid/stat" 2>/dev/null && [ "$state" != Z ]; do
+        n=$((n + 1))
+    done
+fi
 exit "$status"
