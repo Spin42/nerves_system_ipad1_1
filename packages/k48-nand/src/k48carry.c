@@ -287,6 +287,46 @@ static int carry_check(void)
     return 0;
 }
 
+/* a FREE block for a new index block, as iOS's allocateNewBlock takes one (the lowest erase
+ * count) among those this tool may take (yv_free_ok), when KEEP_FREE others stay FREE and
+ * every page of it reads erased; or NONE */
+static uint32_t carry_free_block(void)
+{
+    uint32_t best = NONE, nfree = 0;
+    for (uint32_t b = 0; b < NSB; b++)
+        if (CY.X.st[b] == CXS_FREE && !is_ctrl(b)) {
+            nfree++;
+            if ((best == NONE || CY.X.ec[b] < CY.X.ec[best]) && yv_free_ok(b))
+                best = b;
+        }
+    return nfree > KEEP_FREE && best != NONE && yv_free_full(best) ? best : NONE;
+}
+
+/* The open index block LIB, full, closed as iOS closes one (its BTOC: the TOC page numbers,
+ * type 0x0c, usn 0 for a block opened before the last mount), and NB, erased, the open
+ * one from now on.  0, or -1 with nothing more to be written. */
+static int carry_index_roll(uint32_t lib, uint32_t nb)
+{
+    static uint8_t plain[MAX_BTOC * MAX_PAGE] __attribute__((aligned(8))), enc[MAX_PAGE] __attribute__((aligned(8)));
+    uint8_t meta[12];
+    struct cx *X = &CY.X;
+    btoc_encode(X->itoc, NUSER, plain);
+    put_meta(meta, 0, 0, 0, T_BTOC | T_INDEX);
+    for (unsigned i = 0; i < NBTOC; i++) {
+        uint32_t vpn = lib * PPSB + NUSER + i;
+        aese_cbc(EK_META, yv_row(vpn), plain + i * G.c->page, enc, G.c->page);
+        if (yv_prog(vpn, enc, meta) || verify_vpn(vpn, plain + i * G.c->page, meta, DK_META, 0))
+            return -1;
+    }
+    X->st[lib] = CXS_INDEX;
+    if (yv_erase(nb))
+        return -1;
+    X->ec[nb]++;
+    X->st[nb] = CXS_IGC;
+    memset(X->itoc, 0xff, sizeof(X->itoc));
+    return 0;
+}
+
 /* the end of a session: the changed index pages, then the set.  CUR, USED, TOC: the open
  * user block, its pages written and their LPNs; USN above every usn on the flash */
 static int carry_commit(uint32_t cur, uint32_t used, const uint32_t *toc, uint32_t usn)
@@ -301,10 +341,14 @@ static int carry_commit(uint32_t cur, uint32_t used, const uint32_t *toc, uint32
         carry_off("the open user block is not the one carry mode follows");
         return -1;
     }
-    uint32_t lib = le32(X->hdr + CXH_LINDEX), iused = cx_le16(X->hdr + CXH_IUSED);
-    if (iused + CY.ndirty > NUSER) {
-        carry_off("no room for the changed index pages in iOS's open index block");
-        return -1;
+    uint32_t lib = le32(X->hdr + CXH_LINDEX), iused = cx_le16(X->hdr + CXH_IUSED), nb = NONE, c0[4];
+    if (iused + CY.ndirty > NUSER) {            /* the open index block fills: a new one after it */
+        cx_counts(X, c0);
+        nb = carry_free_block();
+        if (nb == NONE || c0[3] + 1 >= le32(X->hdr + 4) || CY.ndirty > 2 * NUSER - iused) {
+            carry_off("no room for the changed index pages, and no index block to take");
+            return -1;
+        }
     }
     if (!carry_tail_erased(lib, iused) || !carry_tail_erased(X->sb, CY.next)) {
         carry_off("the open index block's tail or the next slot is not erased");
@@ -314,6 +358,15 @@ static int carry_commit(uint32_t cur, uint32_t used, const uint32_t *toc, uint32
     if (CY.ndirty)
         carry_allow(lib);
     for (unsigned i = 0; i < CY.ndirty; i++) {
+        if (iused == NUSER) {
+            if (nb == NONE || carry_index_roll(lib, nb)) {
+                carry_off("the full index block could not be closed, or a new one taken");
+                return -1;
+            }
+            lib = nb;
+            nb = NONE;
+            iused = 0;
+        }
         uint32_t k = CY.dirty_k[i], vpn = lib * PPSB + iused, old = X->tarr[k];
         for (unsigned j = 0; j < 1024; j++)
             cx_put32(plain + 4 * j, CY.dirty[i][j]);
@@ -340,6 +393,7 @@ static int carry_commit(uint32_t cur, uint32_t used, const uint32_t *toc, uint32
     cx_put16(X->hdr + CXH_LUSED, (uint16_t)used);
     for (uint32_t i = 0; i < CX_TOCPP; i++)
         X->utoc[i] = i < used ? toc[i] : NONE;
+    cx_put32(X->hdr + CXH_LINDEX, lib);
     cx_put16(X->hdr + CXH_IUSED, (uint16_t)iused);
     cx_put32(X->hdr + CXH_USN, W);
     cx_put32(X->hdr + CXH_USN2, W);
