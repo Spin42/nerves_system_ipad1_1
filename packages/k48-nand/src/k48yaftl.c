@@ -235,13 +235,25 @@ static void user_meta(uint8_t meta[12], uint32_t lpn, uint32_t usn)
     put_meta(meta, lpn, usn, 0, T_USER);
 }
 
-/* BTOC page: {0, 0, 0, 0x08}, as k93yaftl wrote on iOS 6.  UNVERIFIED (iOS 5):
- * the LPN and usn fields; model_check prints iOS's own and refuses another type */
-/* iOS 5.1.1's BTOC pages carry the usn of the superblock's page 0 minus 1
- * (measured on three closed superblocks; iOS 6 writes 0) */
+/* BTOC page: iOS 5.1.1 writes {0, page 0's usn - 1, 0, 0x08} on the superblocks it fills
+ * in normal use (measured on three), and {0, 0, 0, 0x08}, the form iOS 6 always writes, on
+ * the one that was open before a clean restart (measured on two).  This tool writes the
+ * first. */
 static void btoc_meta(uint8_t meta[12], uint32_t first_usn)
 {
     put_meta(meta, 0, first_usn - 1, 0, T_BTOC);
+}
+
+/* M is iOS's BTOC page metadata in one of the two forms above, for a superblock whose
+ * page 0 carries FIRST_USN */
+static int btoc_meta_known(const uint8_t m[META_BYTES], uint32_t first_usn)
+{
+    uint8_t want[12];
+    btoc_meta(want, first_usn);
+    if (!memcmp(m, want, META_BYTES))
+        return 1;
+    put_meta(want, 0, 0, 0, T_BTOC);
+    return !memcmp(m, want, META_BYTES);
 }
 
 /* marker: {0, W + 1, 0, 0x20}, as iOS's own markers on this iPad (pages 16 and
@@ -736,8 +748,8 @@ static int model_check(const struct yw *y)
             printf("iOS's BTOC page %u of superblock %u: lpn %08x usn %08x b8 %02x type %02x (written here: lpn "
                    "%08x usn %08x b8 %02x type %02x)\n", i, y->newest[k], le32(m), le32(m + 4), m[8], m[9],
                    le32(want), le32(want + 4), want[8], want[9]);
-            if (memcmp(m, want, META_BYTES))
-                return fprintf(stderr, "k48yaftl: iOS's BTOC metadata is not what this tool writes\n"), -1;
+            if (!btoc_meta_known(m, le32(m0 + 4)))
+                return fprintf(stderr, "k48yaftl: iOS's BTOC metadata is in neither of iOS 5.1.1's forms\n"), -1;
         }
         return 0;
     }
