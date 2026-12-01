@@ -53,7 +53,7 @@ stub() {
 }
 stub libSystem /usr/lib/libSystem.B.dylib _read _write _lseek _unlink _sleep _waitpid _fork _execve __exit _exit \
     _malloc _free _memcmp _memcpy _memset _bzero _strcmp _CC_SHA256 _sysctlbyname _setgid _setuid _getuid _open \
-    _dup2 _close _setsid _signal _sync _printf _fflush _pread _pwrite _fsync _ioctl _fsctl _strtoul _atoi \
+    _dup2 _close _setsid _signal _kill _sync _printf _fflush _pread _pwrite _fsync _ioctl _fsctl _strtoul _atoi \
     _arc4random _arc4random_buf ___error _getifaddrs _freeifaddrs _mach_task_self_ _task_for_pid _vm_allocate \
     _vm_deallocate _vm_read_overwrite _vm_read _vm_write _vm_region_recurse_64 _mlock _munlock _snprintf dyld_stub_binder
 stub libobjc /usr/lib/libobjc.A.dylib _objc_getClass _objc_allocateClassPair _objc_registerClassPair \
@@ -61,7 +61,8 @@ stub libobjc /usr/lib/libobjc.A.dylib _objc_getClass _objc_allocateClassPair _ob
 stub UIKit /System/Library/Frameworks/UIKit.framework/UIKit _UIApplicationMain
 stub IOKit /System/Library/Frameworks/IOKit.framework/Versions/A/IOKit _IOPMSchedulePowerEvent \
     _IOPMFindPowerManagement _IOPMSleepSystem _IOServiceMatching _IOServiceGetMatchingService \
-    _IORegistryEntryCreateCFProperty _IORegistryEntryCreateCFProperties _IOObjectRelease
+    _IORegistryEntryCreateCFProperty _IORegistryEntryCreateCFProperties _IOObjectRelease \
+    _IOServiceOpen _IOServiceClose _IOConnectCallStructMethod
 stub CoreFoundation /System/Library/Frameworks/CoreFoundation.framework/CoreFoundation \
     _CFDateCreate _CFAbsoluteTimeGetCurrent _CFStringCreateWithCString _CFGetTypeID _CFStringGetTypeID \
     _CFStringGetCString _CFRelease _CFDictionaryGetCount _CFDictionaryGetKeysAndValues _CFArrayGetCount \

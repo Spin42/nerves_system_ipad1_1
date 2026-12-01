@@ -57,6 +57,14 @@ double CFAbsoluteTimeGetCurrent(void);
 int IOPMSchedulePowerEvent(void *, void *, void *);
 mach_port_t IOPMFindPowerManagement(mach_port_t);
 int IOPMSleepSystem(mach_port_t);
+void *IOServiceMatching(const char *);
+mach_port_t IOServiceGetMatchingService(mach_port_t, void *);
+kern_return_t IOServiceOpen(mach_port_t, mach_port_t, u32, mach_port_t *);
+kern_return_t IOServiceClose(mach_port_t);
+kern_return_t IOObjectRelease(mach_port_t);
+kern_return_t IOConnectCallStructMethod(mach_port_t, u32, const void *, unsigned long, void *, unsigned long *);
+void sync(void);
+int kill(int, int);
 u32 arc4random(void);
 unsigned int sleep(unsigned int);
 void (*signal(int, void (*)(int)))(int);
@@ -305,7 +313,49 @@ static u32 find_tramp(u32 *orig)
 	return 0;
 }
 
-/* Returns IOPMSleepSystem's result: 0 when the sleep is under way. */
+/* iOS's FTL writes a quick-mount context set now: AppleNANDFTLUserClient's
+ * WMR_CtrlIO selector 0x10000200 (YAFTL_GetStruct) flushes the index caches,
+ * sets their count to the size passed (10, iOS's own) and writes a full set, as
+ * at shutdown.  The set stays current until iOS's next NAND write, so Linux
+ * starts on it when this is the last thing before the sleep.  0: written. */
+static int ftl_context(void)
+{
+	unsigned char out[16];
+	unsigned long size = 10;
+	mach_port_t conn = 0, svc = IOServiceGetMatchingService(0, IOServiceMatching("AppleNANDFTL"));
+	int r = !svc || IOServiceOpen(svc, mach_task_self_, 0, &conn) || !conn;
+	if (!r) {
+		r = IOConnectCallStructMethod(conn, 0x10000200, 0, 0, out, &size);
+		IOServiceClose(conn);
+	}
+	if (svc)
+		IOObjectRelease(svc);
+	return r;
+}
+
+/* syslogd, paused (SIGSTOP) from the context set to the sleep: the power
+ * manager's message about the sleep would reach its store on the NAND and make
+ * the set stale.  Its pid, or 0. */
+static int syslogd;
+
+static void syslogd_pause(int stop)
+{
+	char text[16] = {0};
+	if (stop && !syslogd) {
+		int fd = open("/var/run/syslog.pid", 0);
+		if (fd >= 0) {
+			read(fd, text, sizeof(text) - 1);
+			close(fd);
+			syslogd = atoi(text);
+		}
+	}
+	if (syslogd > 1)
+		kill(syslogd, stop ? 17 : 19);	/* SIGSTOP, SIGCONT */
+}
+
+/* Returns IOPMSleepSystem's result: 0 when the sleep is under way.  Nothing is
+ * printed between the context set and a sleep under way: the output reaches a
+ * log file, and a NAND write would make the set stale. */
 static int sleep_system(void)
 {
 	/* Spaced wakes: any wake after the hook starts the payload. */
@@ -318,10 +368,15 @@ static int sleep_system(void)
 		n += !IOPMSchedulePowerEvent(CFDateCreate(0, now + after[i]), id, type);
 	printf("%d wake timers scheduled\n", n);
 	fflush(0);
+	syslogd_pause(1);
+	sync();
 	sleep(1);
+	int f = ftl_context();
 	int r = IOPMSleepSystem(IOPMFindPowerManagement(0));
-	printf("IOPMSleepSystem: %d\n", r);
-	fflush(0);
+	if (r || f) {
+		printf("FTL context set %s; IOPMSleepSystem: %d\n", f ? "NOT written" : "written", r);
+		fflush(0);
+	}
 	return r;
 }
 
@@ -471,6 +526,7 @@ static int boot(const char *stub_path, const char *ibec_path, const char *payloa
 			kread(tramp, orig, 8);
 			if (orig[0] != saved[0] || orig[1] != saved[1])
 				fail("the wake hook did not come out", 0);
+			syslogd_pause(0);
 			printf("iOS refused to sleep: wake hook removed\n");
 			fflush(0);
 			exit(1);
