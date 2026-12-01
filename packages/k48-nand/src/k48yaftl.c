@@ -681,19 +681,26 @@ static int yw_init(struct yw *y, int verbose)
     uint32_t maxu = y->C.W + 1;
     for (uint32_t s = 0; s < NSB; s++) {
         int st = -1;
-        for (uint32_t off = 0; off < NUSER && st < 1; off++)
-            if ((st = yv_read(s * PPSB + off, ybuf, m, NULL)) == 2 && off == 0)
-                break;
+        uint32_t u = NONE;
+        uint8_t type = 0;
+        if (sbinfo && sbinfo[s].st)             /* the same first page as the loop below finds */
+            st = sbinfo[s].st, u = sbinfo[s].usn, type = sbinfo[s].type;
+        else {
+            for (uint32_t off = 0; off < NUSER && st < 1; off++)
+                if ((st = yv_read(s * PPSB + off, ybuf, m, NULL)) == 2 && off == 0)
+                    break;
+            if (st == 1)
+                u = le32(m + 4), type = m[9];
+        }
         if (st == 2) {
             y->nfree += !is_ctrl(s);
             continue;
         }
         if (st != 1)
             continue;
-        uint32_t u = le32(m + 4);
         if (u != NONE && u > maxu && !is_ctrl(s))
             maxu = u;
-        if (IS_USER(m[9]) && !is_ctrl(s))
+        if (IS_USER(type) && !is_ctrl(s))
             for (int k = 0; k < 4; k++)
                 if (y->newest[k] == NONE || u > nu[k]) {
                     for (int j = 3; j > k; j--)
@@ -701,7 +708,7 @@ static int yw_init(struct yw *y, int verbose)
                     y->newest[k] = s, nu[k] = u;
                     break;
                 }
-        if ((m[9] & T_INDEX) && (newest_i == NONE || u > ni))
+        if ((type & T_INDEX) && (newest_i == NONE || u > ni))
             newest_i = s, ni = u;
     }
     for (int k = 0; k < 2; k++) {
@@ -961,8 +968,34 @@ static int gc_toc(uint32_t sb, uint32_t *toc)
     return 0;
 }
 
+/* sbinfo from the flash, as build_map records it, for an engine whose map was made
+ * otherwise (the simulator's) */
+static int sb_survey(void)
+{
+    static uint32_t toc[MAX_BTOC * MAX_PAGE / 4];
+    uint8_t m[META_BYTES];
+    free(sbinfo);
+    sbinfo = calloc(NSB, sizeof(*sbinfo));
+    if (!sbinfo)
+        return -1;
+    for (uint32_t sb = 0; sb < NSB; sb++) {
+        int st = -1;
+        uint32_t off = 0;
+        for (; off < TB && st < 1; off++)
+            st = yv_read(sb * PPSB + off, ybuf, m, NULL);
+        if (st < 1)
+            continue;
+        sbinfo[sb] = (struct sbinfo){ le32(m + 4), (uint8_t)st, (uint8_t)(off - 1), m[9], 0 };
+        if (st == 1 && m[9] != 0xff && IS_USER(m[9]))
+            sbinfo[sb].btoc = !gc_toc(sb, toc);
+    }
+    return 0;
+}
+
 /* the candidates (closed user superblocks, control ones and unreadable BTOCs left out) and
- * their current pages, through the map; the GC on from here */
+ * their current pages, through the map; the GC on from here.  From sbinfo the candidates'
+ * current pages are counted over the map, whose every page in a closed superblock came from
+ * that superblock's BTOC: the same count as the BTOCs give. */
 static int gc_setup(struct yw *y)
 {
     static uint32_t toc[MAX_BTOC * MAX_PAGE / 4];
@@ -984,6 +1017,17 @@ static int gc_setup(struct yw *y)
         int st = -1;
         if (is_ctrl(sb))
             continue;
+        if (sbinfo && sbinfo[sb].st) {
+            if (sbinfo[sb].st != 1 || !IS_USER(sbinfo[sb].type))
+                continue;
+            if (!sbinfo[sb].btoc) {
+                skipped++;
+                continue;
+            }
+            sbstate[sb] = SB_CLOSED;
+            n++;
+            continue;
+        }
         for (uint32_t off = 0; off < TB && st < 1; off++)
             st = yv_read(sb * PPSB + off, ybuf, m, NULL);
         if (st != 1 || !IS_USER(m[9]))
@@ -1000,6 +1044,16 @@ static int gc_setup(struct yw *y)
         n++;
         cur += v;
     }
+    if (sbinfo)
+        for (uint32_t i = 0; i < NMB; i++)
+            for (uint32_t j = 0; l2v[i] && j < MB_LPNS; j++) {
+                uint32_t v = l2v[i][j], sb = v / PPSB;
+                if (v != NONE && v % PPSB < NUSER && sb < NSB && sbstate[sb] == SB_CLOSED &&
+                    !(sbinfo[sb].st != 1 || !IS_USER(sbinfo[sb].type) || !sbinfo[sb].btoc)) {
+                    sbvalid[sb]++;
+                    cur++;
+                }
+            }
     y->gc = 1;
     if (y->verbose)
         printf("GC: %u closed user superblocks (%llu MB current), %u without a readable BTOC left alone; new data "

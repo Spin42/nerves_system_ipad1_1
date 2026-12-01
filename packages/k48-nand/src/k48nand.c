@@ -2508,6 +2508,17 @@ struct sbrec {
     uint32_t sb, usn;
 };
 
+/* What build_map read of each superblock, which k48yaftl's writer takes up instead of
+ * reading the flash again; true of the flash until anything is programmed or erased.  st:
+ * the status of the first of its first TB pages that is not unreadable (1 readable, 2
+ * erased; 0 when all are), off that page, type and usn its metadata's; btoc: a user
+ * superblock whose BTOC pages read as a BTOC. */
+struct sbinfo {
+    uint32_t usn;
+    uint8_t st, off, type, btoc;
+};
+static struct sbinfo *sbinfo;
+
 static int by_usn_desc(const void *a, const void *b)
 {
     const struct sbrec *x = a, *y = b;
@@ -2610,6 +2621,8 @@ static int build_map(int verbose)
     NMB = (NLPN + MB_LPNS - 1) >> MB_SHIFT;
     sbs = calloc(NSB, sizeof(*sbs));
     l2v = calloc(NMB, sizeof(*l2v));
+    free(sbinfo);
+    sbinfo = calloc(NSB, sizeof(*sbinfo));      /* without it the writer reads for itself */
     if (!sbs || !l2v) {
         fprintf(stderr, "k48nand: out of memory\n");
         free(sbs);
@@ -2620,12 +2633,15 @@ static int build_map(int verbose)
     /* 1. classify: the first readable page of each superblock (one per bank) */
     for (uint32_t sb = 0; sb < NSB; sb++) {
         int st = -1;
-        for (uint32_t off = 0; off < TB && st < 1; off++)
+        uint32_t off = 0;
+        for (; off < TB && st < 1; off++)
             st = read_vpn(sb * PPSB + off, pdata, m, NULL);
         if (st < 1) {
             nbad++;
             continue;
         }
+        if (sbinfo)
+            sbinfo[sb] = (struct sbinfo){ le32(m + 4), (uint8_t)st, (uint8_t)(off - 1), m[9], 0 };
         if (st == 2 || m[9] == 0xff) {
             nfree++;
             continue;
@@ -2655,6 +2671,8 @@ static int build_map(int verbose)
     for (unsigned i = 0; i < nuser; i++) {
         uint32_t sb = sbs[i].sb;
         if (!read_btoc(sb, toc, &ty)) {
+            if (sbinfo)
+                sbinfo[sb].btoc = 1;
             for (int off = (int)nuserpg - 1; off >= 0; off--) {
                 uint32_t lpn = le32(toc + 4 * off);
                 if (lpn != NONE)
