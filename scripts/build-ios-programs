@@ -55,16 +55,18 @@ stub libSystem /usr/lib/libSystem.B.dylib _read _write _lseek _unlink _sleep _wa
     _malloc _free _memcmp _memcpy _memset _bzero _strcmp _CC_SHA256 _sysctlbyname _setgid _setuid _getuid _open \
     _dup2 _close _setsid _signal _sync _printf _fflush _pread _pwrite _fsync _ioctl _fsctl _strtoul _atoi \
     _arc4random _arc4random_buf ___error _getifaddrs _freeifaddrs _mach_task_self_ _task_for_pid _vm_allocate \
-    _vm_deallocate _vm_read_overwrite _vm_read _vm_write _vm_region_recurse_64 _mlock _munlock dyld_stub_binder
+    _vm_deallocate _vm_read_overwrite _vm_read _vm_write _vm_region_recurse_64 _mlock _munlock _snprintf dyld_stub_binder
 stub libobjc /usr/lib/libobjc.A.dylib _objc_getClass _objc_allocateClassPair _objc_registerClassPair \
     _class_addMethod _sel_registerName _objc_msgSend _objc_msgSend_stret
 stub UIKit /System/Library/Frameworks/UIKit.framework/UIKit _UIApplicationMain
 stub IOKit /System/Library/Frameworks/IOKit.framework/Versions/A/IOKit _IOPMSchedulePowerEvent \
     _IOPMFindPowerManagement _IOPMSleepSystem _IOServiceMatching _IOServiceGetMatchingService \
-    _IORegistryEntryCreateCFProperty _IOObjectRelease
+    _IORegistryEntryCreateCFProperty _IORegistryEntryCreateCFProperties _IOObjectRelease
 stub CoreFoundation /System/Library/Frameworks/CoreFoundation.framework/CoreFoundation \
     _CFDateCreate _CFAbsoluteTimeGetCurrent _CFStringCreateWithCString _CFGetTypeID _CFStringGetTypeID \
-    _CFStringGetCString _CFRelease
+    _CFStringGetCString _CFRelease _CFDictionaryGetCount _CFDictionaryGetKeysAndValues _CFArrayGetCount \
+    _CFArrayGetValueAtIndex _CFNumberGetTypeID _CFBooleanGetTypeID _CFDataGetTypeID _CFArrayGetTypeID \
+    _CFDictionaryGetTypeID _CFNumberGetValue _CFBooleanGetValue _CFDataGetLength _CFDataGetBytePtr
 clang "${target[@]}" -c ios/lib/start.s -o "$b/start.o"
 program() { # output, objects and libraries...
     local output=$1; shift
@@ -111,11 +113,13 @@ build Nerves ios/app/Nerves.c
 build partition ios/partition/nerves-partition.c
 build gpt_plan ios/partition/gpt_plan.c
 build helper ios/helper/helper.c
-for unit in uboot_env slot bootimage wifi_region; do build "$unit" "ios/lib/$unit.c"; done
+for unit in uboot_env slot bootimage wifi_region flash_check flash_read; do build "$unit" "ios/lib/$unit.c"; done
 program "$out/Nerves" "$b/Nerves.o" "$b/stubs/libSystem.dylib" "$b/stubs/libobjc.dylib" "$b/stubs/UIKit.dylib"
 program "$out/nerves-ipad1-helper" "$b/helper.o" "$b/gpt_plan.o" "$b/uboot_env.o" "$b/slot.o" "$b/bootimage.o" \
-    "$b/wifi_region.o" "$b/stubs/libSystem.dylib" "$b/stubs/IOKit.dylib" "$b/stubs/CoreFoundation.dylib"
-program "$out/nerves-partition" "$b/partition.o" "$b/gpt_plan.o" "$b/stubs/libSystem.dylib"
+    "$b/wifi_region.o" "$b/flash_check.o" "$b/flash_read.o" "$b/stubs/libSystem.dylib" "$b/stubs/IOKit.dylib" \
+    "$b/stubs/CoreFoundation.dylib"
+program "$out/nerves-partition" "$b/partition.o" "$b/gpt_plan.o" "$b/flash_check.o" "$b/flash_read.o" \
+    "$b/stubs/libSystem.dylib" "$b/stubs/IOKit.dylib" "$b/stubs/CoreFoundation.dylib"
 for binary in Nerves nerves-ipad1-helper nerves-partition; do ldid -S "$out/$binary"; done
 
 # Icons: the unmodified (white) Nerves logo on a plain dark background; the

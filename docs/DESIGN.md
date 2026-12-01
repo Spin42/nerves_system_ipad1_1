@@ -154,6 +154,24 @@ the stub that runs on the wake. It wires a pool of pages and looks for one
 in it: 48 MiB first, then 80 and 112 MiB, because a running iOS 5's free
 memory is often too fragmented for the smallest.
 
+## The flash check
+
+Before the helper opens any disk, and before the partition tool reads or
+writes the partition table, both check that the flash is the one this system
+was built and tested for. iOS describes its flash in the IORegistry entry of
+class `IOFlashStorageDevice`; `ios/lib/flash_read.c` reads that entry's
+properties as `key=value` lines, and `ios/lib/flash_check.c` requires every
+line of `ios/lib/flash_profile.h` to be there with exactly that value: raw
+NAND (`ppn-device=false`), the Micron chip (`device-readid`), 4 chip enables
+on 2 buses (`ce-bitmap` 0x505), 4096 blocks of 256 pages of 4096 + 224
+bytes, the metadata, ECC and bad-block table formats, and the vendor type.
+
+On any other flash the launcher says so and stops, the partition tool exits
+with status 16, and nothing on the iPad has been read or changed;
+`nerves-ipad1-helper flash` prints what iOS reports and the first property
+that differs. The flash tools in Linux check the same chip again when they
+identify it, before any page is read.
+
 ## What is specific to one iPad
 
 As on the iPad 2: the Nerves partition is found by name; the serial number

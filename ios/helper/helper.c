@@ -6,6 +6,11 @@
  *   boot   choose the firmware slot, update the firmware environment and
  *          the Wi-Fi firmware region, stage the slot's payload and hand
  *          over to k48ap-hold (detached; its output goes to the log)
+ *   flash  print the flash as iOS reports it, and whether it is supported
+ *
+ * Before it opens any disk, the helper checks that the flash is the one this
+ * system supports (ios/lib/flash_profile.h): on any other it stops, having
+ * written nothing.
  *
  * The Nerves partition is found by name in the GPT that LwVM presents on
  * /dev/rdisk0s1. It carries a firmware environment, a Wi-Fi firmware region
@@ -19,10 +24,12 @@
  * out with write(): a stdio buffer would be lost at the exec. Nothing here
  * divides: the A4 has no divide instruction and no helper is linked.
  *
- * Exit status of check: 0 ready, 75 no Nerves partition, 80 no firmware
- * installed, anything else an error. Installed setuid root; accepts
+ * Exit status of check: 0 ready, 75 no Nerves partition, 77 unsupported
+ * flash, 80 no firmware installed, anything else an error. Installed setuid root; accepts
  * nothing else. */
 #include "bootimage.h"
+#include "flash_check.h"
+#include "flash_profile.h"
 #include "gpt_plan.h"
 #include "slot.h"
 #include "uboot_env.h"
@@ -77,7 +84,8 @@ struct asset { const char *path; size_t length; unsigned char digest[32]; };
 
 static unsigned char gpt[2][GPT_SECTOR], env[UBOOT_ENV_SIZE], env_before[UBOOT_ENV_SIZE];
 static unsigned char wifi_now[WIFI_REGION_SIZE], wifi_next[WIFI_REGION_SIZE], nvram[8192];
-static char serial[32];
+static char serial[32], flash_text[FLASH_TEXT_MAX];
+
 
 static unsigned long length_of(const char *s)
 {
@@ -307,6 +315,22 @@ static int write_payload(const unsigned char *data, size_t size)
     return ok;
 }
 
+/* 1 when iOS reports the supported flash; else 0, with the reason said */
+static int flash_supported(void)
+{
+    char why[256];
+    if (flash_read(flash_text, sizeof(flash_text))) {
+        say("iOS does not describe its flash (no IOFlashStorageDevice); nothing was done.");
+        return 0;
+    }
+    if (flash_check(flash_text, FLASH_PROFILE, why, sizeof(why))) {
+        say("This iPad's flash is not the one this system supports; nothing was done.");
+        say(why);
+        return 0;
+    }
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     char slot = 0;
@@ -316,8 +340,16 @@ int main(int argc, char **argv)
     long wifi;
     int booting, disk, error, child, log, input;
 
-    if (argc != 2 || (strcmp(argv[1], "check") && strcmp(argv[1], "boot")))
+    if (argc != 2 || (strcmp(argv[1], "check") && strcmp(argv[1], "boot") && strcmp(argv[1], "flash")))
         return 64;
+    if (!strcmp(argv[1], "flash")) {
+        int ok = flash_supported();
+        if (flash_text[0])
+            write(1, flash_text, length_of(flash_text));
+        if (ok)
+            say("Supported.");
+        return ok ? 0 : 77;
+    }
     booting = !strcmp(argv[1], "boot");
     if (setgid(0) || setuid(0) || getuid() != 0)
         return 65;
@@ -327,6 +359,8 @@ int main(int argc, char **argv)
                        : "The Nerves package is damaged; reinstall it.");
         return 70 + error;
     }
+    if (!flash_supported())
+        return 77;
     disk = open_nerves();
     if (disk < 0) {
         say("There is no Nerves partition. Reinstall the package (see the README).");

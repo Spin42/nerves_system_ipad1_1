@@ -105,6 +105,10 @@ static void boot(id self, SEL _cmd, id sender)
         set_text(status, "No firmware is installed yet.\nInstall one from your computer;\nsee the README.");
         return;
     }
+    if (code == 77) {
+        set_text(status, "This iPad's flash is not the one\nthis system supports. Nothing was\nchanged on the iPad.");
+        return;
+    }
     if (code != 0) {
         set_text(status, "Nerves cannot start.\nRun the helper's check over SSH\nfor the reason.");
         return;

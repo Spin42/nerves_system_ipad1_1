@@ -26,7 +26,7 @@ with IEx on its screen (serial number hidden).</em></p>
 |---|---|
 | Model identifier | iPad1,1 (board K48AP, Apple A4) |
 | Tested on | one 16 GB iPad |
-| Internal flash | raw Micron NAND `2c 68 04 46`, 4 chip enables; the flash tools identify it and refuse any other |
+| Internal flash | raw Micron NAND `2c 68 04 46`, 4 chip enables of 4096 blocks; checked from iOS before anything is changed, any other is refused |
 | iOS | 5.1.1 (9B206), **already jailbroken**, with OpenSSH, `openssl` and `dpkg` |
 | Computer | Linux, with a USB cable to the iPad |
 

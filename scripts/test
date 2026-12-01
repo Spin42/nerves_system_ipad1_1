@@ -32,6 +32,8 @@ build test_slot "$root/test/test_slot.c" "$root/ios/lib/slot.c" "$root/ios/lib/u
 "$out/test_slot"
 build test_wifi_region "$root/test/test_wifi_region.c" "$root/ios/lib/wifi_region.c" "$root/ios/lib/uboot_env.c"
 "$out/test_wifi_region" "$out/region.bin"
+build test_flash_check "$root/test/test_flash_check.c" "$root/ios/lib/flash_check.c"
+"$out/test_flash_check"
 # The region as docs/DESIGN.md describes it, read independently.
 python3 - "$out/region.bin" <<'PY'
 import struct, sys, zlib
