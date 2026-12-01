@@ -305,7 +305,8 @@ static u32 find_tramp(u32 *orig)
 	return 0;
 }
 
-static void sleep_system(void)
+/* Returns IOPMSleepSystem's result: 0 when the sleep is under way. */
+static int sleep_system(void)
 {
 	/* Spaced wakes: any wake after the hook starts the payload. */
 	static const unsigned char after[] = {6, 12, 20, 30, 45, 60, 90, 120};
@@ -318,8 +319,10 @@ static void sleep_system(void)
 	printf("%d wake timers scheduled\n", n);
 	fflush(0);
 	sleep(1);
-	printf("IOPMSleepSystem: %d\n", IOPMSleepSystem(IOPMFindPowerManagement(0)));
+	int r = IOPMSleepSystem(IOPMFindPowerManagement(0));
+	printf("IOPMSleepSystem: %d\n", r);
 	fflush(0);
+	return r;
 }
 
 /* The images the stub copies into place: where they go, and the first one
@@ -355,7 +358,7 @@ static void add_image(const char *name, const char *path, u32 dst)
 static int boot(const char *stub_path, const char *ibec_path, const char *payload_path,
 		const char *ibss_path)
 {
-	u32 stub, stub_len, orig[2], hook[2], block = ~0u, tramp, n = 0, next = 0, pages = 0;
+	u32 stub, stub_len, orig[2], saved[2], hook[2], block = ~0u, tramp, n = 0, next = 0, pages = 0;
 	u32 *table, table_len, entry;
 	if (load(stub_path, &stub, &stub_len) || stub_len > STUB_TABLE)
 		fail("reading the stub", 0);
@@ -449,13 +452,31 @@ static int boot(const char *stub_path, const char *ibec_path, const char *payloa
 	/* ldr pc, [pc, #-4]; .word block */
 	hook[0] = 0xe51ff004;
 	hook[1] = block;
+	saved[0] = orig[0];
+	saved[1] = orig[1];
 	if (vm_write(kernel, tramp, (u32)hook, 8))
 		fail("writing the wake hook", 0);
 	kread(tramp, orig, 8);
 	if (orig[0] != hook[0] || orig[1] != hook[1])
 		fail("wake hook did not stick", 0);
 	printf("wake hook installed\n");
-	sleep_system();
+	/* iOS refuses to sleep (kIOReturnNotPermitted) until its boot is
+	 * declared complete; a refused sleep is retried, then the hook comes
+	 * out again and this returns an error, so that nothing staged here can
+	 * start on a later, unrelated wake. */
+	for (u32 i = 0; sleep_system(); i++) {
+		if (i == 4) {
+			if (vm_write(kernel, tramp, (u32)saved, 8))
+				fail("removing the wake hook", 0);
+			kread(tramp, orig, 8);
+			if (orig[0] != saved[0] || orig[1] != saved[1])
+				fail("the wake hook did not come out", 0);
+			printf("iOS refused to sleep: wake hook removed\n");
+			fflush(0);
+			exit(1);
+		}
+		sleep(5);
+	}
 	/* The pages stay wired as long as this process runs. */
 	for (;;)
 		sleep(3600);
