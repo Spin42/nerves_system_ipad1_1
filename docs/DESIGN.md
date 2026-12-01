@@ -167,7 +167,7 @@ on 2 buses (`ce-bitmap` 0x505), 4096 blocks of 256 pages of 4096 + 224
 bytes, the metadata, ECC and bad-block table formats, and the vendor type.
 
 On any other flash the launcher says so and stops, the partition tool exits
-with status 16, and nothing on the iPad has been read or changed;
+with status 16, and neither the partition table nor the flash has been read or changed;
 `nerves-ipad1-helper flash` prints what iOS reports and the first property
 that differs. The flash tools in Linux check the same chip again when they
 identify it, before any page is read.
