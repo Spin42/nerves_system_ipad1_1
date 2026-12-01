@@ -31,6 +31,9 @@ static struct {
     uint64_t moved;
 } CY;
 
+/* the map was made from the index of the set of this usn (carry_map); 0: from the flash */
+static uint32_t map_ctx_W;
+
 static void carry_off(const char *why)
 {
     if (CY.on)
@@ -125,11 +128,11 @@ static int carry_start(const struct ctl *C)
     if (CY.lub >= NSB || X->st[CY.lub] != CXS_GC || CY.lused >= NUSER || lib >= NSB || X->st[lib] != CXS_IGC ||
         iused >= NUSER)
         return carry_skip("the set's open blocks are not as known");
-    if (!carry_tail_erased(CY.lub, CY.lused) || !carry_tail_erased(lib, iused))
-        return carry_skip("an open block's tail is not erased");
+    if (!carry_tail_erased(CY.lub, CY.lused))  /* the first write goes there; the index block */
+        return carry_skip("the open user block's tail is not erased");  /* and the slot: at the commit */
     CY.next = C->set_off + CTXN + 1;
-    if (CY.next + CTXN + 1 > PPSB || C->next > CY.next || !carry_tail_erased(C->sb, C->next))
-        return carry_skip("no erased slot for the next set in the control superblock");
+    if (CY.next + CTXN + 1 > PPSB || C->next > CY.next)
+        return carry_skip("no slot for the next set in the control superblock");
     CY.slot = calloc(CX_TOCN, sizeof(*CY.slot));
     CY.dirty = malloc(CY_MAXDIRTY * sizeof(*CY.dirty));
     CY.dirty_k = malloc(CY_MAXDIRTY * sizeof(*CY.dirty_k));
@@ -303,6 +306,10 @@ static int carry_commit(uint32_t cur, uint32_t used, const uint32_t *toc, uint32
         carry_off("no room for the changed index pages in iOS's open index block");
         return -1;
     }
+    if (!carry_tail_erased(lib, iused) || !carry_tail_erased(X->sb, CY.next)) {
+        carry_off("the open index block's tail or the next slot is not erased");
+        return -1;
+    }
     /* 1. the changed index pages, in iOS's open index block */
     if (CY.ndirty)
         carry_allow(lib);
@@ -357,5 +364,93 @@ static int carry_commit(uint32_t cur, uint32_t used, const uint32_t *toc, uint32
     printf("carry mode: set W %08x written at superblock %u page %u: %llu page(s) moved, %u index page(s); "
            "iOS's next mount is a quick one\n", W, X->sb, CY.next, (unsigned long long)CY.moved, CY.ndirty);
     CY.on = 0;
+    return 0;
+}
+
+/* The map from iOS's index instead of the flash: when the newest set describes the flash
+ * exactly, its index is the map (it differs from what a restore rebuilds only by iOS's
+ * trims, which stay unmapped here).  The superblocks' first pages are surveyed (ctl_find's
+ * checks need them); no first page and neither open block's last page may carry a usn
+ * above the set's, so that the writer's usn base can come from the set; the GC's
+ * candidates are the blocks the set holds as closed data, with its valid-page counts.  The
+ * map's blocks are filled from their index pages when first used (carry_fault):
+ * map_prealloc fills the served partitions' at the start.  0, or -1 and the map empty. */
+static uint32_t ctx_tarr[CX_TOCN];
+static uint16_t ctx_vd[CX_MAXSB];
+static int map_fault_bad;               /* an index page did not read: no GC erase, no write */
+
+static void carry_fault(uint32_t mb)
+{
+    static uint8_t dec[MAX_PAGE] __attribute__((aligned(8)));
+    uint8_t m[META_BYTES];
+    uint32_t row, v = mb < CX_TOCN ? ctx_tarr[mb] : NONE;
+    uint32_t *q = map_chunk_alloc();
+    if (!q) {
+        map_fault_bad = 1;
+        carry_off("no memory for the map");
+        return;
+    }
+    memset(q, 0xff, MB_LPNS * 4);
+    if (v != NONE) {
+        if (yv_read(v, ybuf, m, &row) != 1 || !(m[9] & T_INDEX) || le32(m) != mb) {
+            fprintf(stderr, "k48yaftl: index page %u at vpn %u does not read: no more writes or GC\n", mb, v);
+            map_fault_bad = 1;
+            carry_off("an index page does not read");
+            return;
+        }
+        aesf_cbc(DK_META, row, ybuf, dec, G.c->page);
+        for (unsigned i = 0; i < MB_LPNS; i++) {
+            q[i] = le32(dec + 4 * i);
+            mapped += q[i] != NONE;
+        }
+    }
+    l2v[mb] = q;
+    nmapblocks++;
+}
+
+static int map_skip(const char *why)
+{
+    printf("map: from the flash, not from iOS's index: %s\n", why);
+    return -1;
+}
+
+static int carry_map(void)
+{
+    static struct cx X;
+    static uint8_t pg[CX_PAGES][MAX_PAGE];
+    struct ctl C;
+    uint8_t m[META_BYTES];
+    uint64_t t0 = now_us();
+    map_ctx_W = 0;
+    map_fault_bad = 0;
+    map_survey_only = 1;
+    int r = build_map(1);
+    map_survey_only = 0;
+    if (r || ctl_find(&C, 0))
+        return -1;
+    if (C.changed)
+        return map_skip("iOS changed the flash after its set");
+    if (cx_load(C.sb, C.set_off, &X, pg) || X.W != C.W)
+        return map_skip("the newest set does not load");
+    for (uint32_t sb = 0; sb < NSB; sb++)
+        if (!is_ctrl(sb) && sbinfo[sb].st == 1 && sbinfo[sb].usn != NONE && sbinfo[sb].usn > C.W)
+            return map_skip("a superblock newer than the set");
+    uint32_t blk[2] = { le32(X.hdr + CXH_LUSER), le32(X.hdr + CXH_LINDEX) };
+    uint32_t used[2] = { cx_le16(X.hdr + CXH_LUSED), cx_le16(X.hdr + CXH_IUSED) };
+    for (int k = 0; k < 2; k++)
+        if (blk[k] >= NSB || used[k] > NUSER ||
+            (used[k] && (yv_read(blk[k] * PPSB + used[k] - 1, ybuf, m, NULL) != 1 || le32(m + 4) > C.W)))
+            return map_skip("an open block's last page is not as the set has it");
+    for (uint32_t k = 0; k < CX_TOCN; k++)
+        if (X.tarr[k] != NONE && X.tarr[k] / PPSB >= NSB)
+            return map_skip("an index page out of range");
+    memcpy(ctx_tarr, X.tarr, sizeof(ctx_tarr));
+    for (uint32_t sb = 0; sb < NSB; sb++) {
+        sbinfo[sb].btoc = X.st[sb] == CXS_DATA;
+        ctx_vd[sb] = X.vd[sb];
+    }
+    map_fault = carry_fault;
+    map_ctx_W = C.W;
+    printf("map from iOS's index (set W %08x), its pages read as used (%u ms)\n", C.W, ms_since(t0));
     return 0;
 }

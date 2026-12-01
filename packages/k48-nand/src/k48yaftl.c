@@ -551,7 +551,7 @@ static int ctx_after(const struct ctl *C, int verbose)
     if (verbose)
         printf("  erased since the set, though not FREE in it:");
     for (uint32_t sb = 0; sb < NSB && sb < G.c->page; sb++)
-        if (st10[sb] != 0xff && !is_ctrl(sb) && yv_read(sb * PPSB, ybuf, m, NULL) == 2) {
+        if (st10[sb] != 0xff && !is_ctrl(sb) && sbinfo[sb].st == 2) {   /* the survey's page 0 */
             erased++;
             if (shown++ < 8 && verbose)
                 printf(" %u (status %02x)", sb, st10[sb]);
@@ -574,23 +574,28 @@ static int ctl_find(struct ctl *C, int verbose)
                 seen |= V[c2 / 3].ctrl[c2 % 3] == sb;
             if (sb >= NSB || seen)
                 continue;
-            uint32_t next = PPSB;
-            for (uint32_t off = 0; off < PPSB; off++) {
-                int st = ctx_plain(sb, off, dec, m);
-                if (st == 2) {
-                    next = off;
+            /* sets begin only at slot starts: those are read, then the pages of the last
+             * slot up to the first erased one */
+            uint32_t next = PPSB, s = 0;
+            for (; s < PPSB; s += CTXN + 1) {
+                int st = ctx_plain(sb, s, dec, m);
+                if (st == 2)
                     break;
-                }
                 if (st != 1 || m[9] != T_CTX || memcmp(dec, "CX01", 4))
                     continue;
                 uint32_t W = le32(dec + 0x10);
                 if (le32(m + 4) == W && (C->sb == NONE || W > C->W)) {
                     C->sb = sb;
-                    C->set_off = off;
+                    C->set_off = s;
                     C->hdr_n = le32(dec + 0x2c);
                     C->W = W;
                 }
             }
+            for (uint32_t off = s ? s - CTXN : 0; off < PPSB && off <= s; off++)
+                if (yv_read(sb * PPSB + off, ybuf, m, NULL) == 2) {
+                    next = off;
+                    break;
+                }
             if (C->sb == sb)
                 C->next = next;
             if (verbose)
@@ -723,6 +728,7 @@ static void yw_gc(struct yw *y);
 
 static void l2v_set(uint32_t lpn, uint32_t vpn)
 {
+    l2v_get(lpn);                       /* a block from iOS's index is filled first */
     take(lpn, vpn);                     /* makes the map block */
     if (l2v[lpn >> MB_SHIFT])
         l2v[lpn >> MB_SHIFT][lpn & (MB_LPNS - 1)] = vpn;
@@ -777,7 +783,7 @@ static int yw_init(struct yw *y, int verbose)
         if ((type & T_INDEX) && (newest_i == NONE || u > ni))
             newest_i = s, ni = u;
     }
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < 2 && map_ctx_W != y->C.W; k++) {   /* carry_map checked them */
         uint32_t s = k ? newest_i : y->newest[0], off = 0;
         if (s != NONE && sbinfo && sbinfo[s].scanned) {    /* its user pages' usns already read */
             if (sbinfo[s].pmax != NONE && sbinfo[s].pmax > maxu)
@@ -977,6 +983,8 @@ static int yw_put_enc(struct yw *y, uint32_t lpn, const uint8_t *plain, const ui
     uint8_t meta[12];
     if (raw ? !y->in_gc || lpn >= NLPN : !lpn_ok(lpn))
         return fprintf(stderr, "k48yaftl: LPN 0x%x is not one this command may write\n", lpn), -1;
+    if (map_fault_bad)
+        return -1;
     if (!y->open && y->gc && !y->in_gc && !y->dry) {
         if (y->nfree <= gc_floor)
             yw_gc(y);                           /* may leave a superblock open, holding its copies */
@@ -1145,7 +1153,12 @@ static int gc_setup(struct yw *y)
         n++;
         cur += v;
     }
-    if (sbinfo)
+    if (sbinfo && map_ctx_W)                    /* the map is read as used: iOS's counts */
+        for (uint32_t sb = 0; sb < NSB; sb++) {
+            if (sbstate[sb] == SB_CLOSED && sbinfo[sb].st)
+                sbvalid[sb] = ctx_vd[sb], cur += ctx_vd[sb];
+        }
+    else if (sbinfo)
         for (uint32_t i = 0; i < NMB; i++)
             for (uint32_t j = 0; l2v[i] && j < MB_LPNS; j++) {
                 uint32_t v = l2v[i][j], sb = v / PPSB;
@@ -1208,6 +1221,10 @@ static int gc_one(struct yw *y, uint32_t v)
             return fprintf(stderr, "k48yaftl: GC: superblock %u page %u still current after the copies: left "
                            "alone\n", v, off), -1;
         }
+    if (map_fault_bad) {
+        sbstate[v] = SB_NOT;
+        return fprintf(stderr, "k48yaftl: GC: superblock %u left alone: the map is not whole\n", v), -1;
+    }
     sbstate[v] = SB_NOT;
     sbvalid[v] = 0;
     carry_erase(v);
@@ -2054,6 +2071,10 @@ static int map_prealloc(const struct part *p)
             continue;
         uint32_t l0 = p->phys[c] * per;
         for (uint32_t l = l0; l < l0 + per && l < NLPN; l += MB_LPNS) {
+            if (map_fault)
+                l2v_get(l);
+            if (map_fault_bad)
+                return fprintf(stderr, "k48yaftl: the map from iOS's index is not whole\n"), -1;
             if (l2v[l >> MB_SHIFT])
                 continue;
             uint32_t *q = map_chunk_alloc();
@@ -2075,7 +2096,7 @@ static int cmd_serve(char **argv, int argc)
         carry = 1, argv++, argc--;
     if (argc < 1 || argc > YEXP_MAX)
         return fprintf(stderr, "usage: k48yaftl serve [--carry] PART[:rw|:ro] ... (1 to %d)\n", YEXP_MAX), 1;
-    if (yopen(1) || lv_read())
+    if (yopen(0) || ((!carry || carry_map()) && build_map(1)) || lv_read())
         return 1;
     for (int i = 0; i < argc; i++) {
         char name[48];

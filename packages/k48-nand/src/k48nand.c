@@ -2498,9 +2498,17 @@ static uint32_t **l2v;
 static uint32_t NLPN, NMB;
 static uint32_t mapped, maxlpn, nmapblocks;
 
+/* When set, a map block not made yet is first filled by it (k48yaftl's map from iOS's
+ * index, k48carry.c: one index page per block). */
+static void (*map_fault)(uint32_t mb);
+
 static uint32_t l2v_get(uint32_t lpn)
 {
     const uint32_t *b = lpn < NLPN ? l2v[lpn >> MB_SHIFT] : NULL;
+    if (!b && map_fault && lpn < NLPN) {
+        map_fault(lpn >> MB_SHIFT);
+        b = l2v[lpn >> MB_SHIFT];
+    }
     return b ? b[lpn & (MB_LPNS - 1)] : NONE;
 }
 
@@ -2519,6 +2527,9 @@ struct sbinfo {
     uint8_t st, off, type, btoc, scanned;
 };
 static struct sbinfo *sbinfo;
+
+/* build_map stops after its survey (step 1): the map stays empty, sbinfo is made */
+static int map_survey_only;
 
 static int by_usn_desc(const void *a, const void *b)
 {
@@ -2553,6 +2564,7 @@ static void map_free(void)
         }
     free(l2v);
     l2v = NULL;
+    map_fault = NULL;
     mapped = maxlpn = nmapblocks = 0;
 }
 
@@ -2666,6 +2678,11 @@ static int build_map(int verbose)
             if (other_types[t])
                 fprintf(stderr, "  other superblocks with first-page type 0x%02x: %u\n", t, other_types[t]);
         }
+
+    if (map_survey_only) {
+        free(sbs);
+        return 0;
+    }
 
     /* 2. newest first; in each, its BTOC, later offsets first; first sighting wins */
     qsort(sbs, nuser, sizeof(*sbs), by_usn_desc);
