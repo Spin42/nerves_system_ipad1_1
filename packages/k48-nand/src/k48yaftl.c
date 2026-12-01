@@ -500,6 +500,54 @@ static int marker_ok(uint32_t sb, uint32_t slot, uint32_t W)
     return !memcmp(a, b, G.c->page);
 }
 
+static int lv_chunk(uint32_t lpn, const char **name);
+
+/* What iOS wrote after its newest set, which its marker records: the pages of the
+ * set's open user and index blocks past the counts the set holds (header +0x0c/+0x66,
+ * +0x14/+0x68), with the first few LPNs and their partitions, and the user superblocks
+ * opened since (page 0 newer than W). */
+static void ctx_after(const struct ctl *C)
+{
+    static uint8_t hdr[MAX_PAGE];
+    uint8_t m[META_BYTES];
+    if (ctx_plain(C->sb, C->set_off, hdr, m) != 1)
+        return;
+    uint32_t blk[2] = { le32(hdr + 0x0c), le32(hdr + 0x14) };
+    unsigned used[2] = { (unsigned)(hdr[0x66] | hdr[0x67] << 8), (unsigned)(hdr[0x68] | hdr[0x69] << 8) };
+    for (int k = 0; k < 2; k++) {
+        unsigned n = 0;
+        if (blk[k] >= NSB || used[k] > NUSER)
+            continue;
+        printf("  after the set, %s block %u (%u pages in the set):", k ? "index" : "user", blk[k], used[k]);
+        for (uint32_t off = used[k]; off < NUSER && yv_read(blk[k] * PPSB + off, ybuf, m, NULL) == 1; off++, n++)
+            if (n < 8) {
+                const char *name = "";
+                if (!k)
+                    lv_chunk(le32(m), &name);
+                printf(" %s%x%s%s", k ? "toc " : "lpn ", le32(m), *name ? " " : "", name);
+            }
+        printf("%s %u page(s)\n", n > 8 ? " ..." : "", n);
+    }
+    unsigned newer = 0;
+    for (uint32_t sb = 0; sbinfo && sb < NSB; sb++)
+        newer += sbinfo[sb].st == 1 && IS_USER(sbinfo[sb].type) && sbinfo[sb].usn > C->W;
+    if (sbinfo)
+        printf("  user superblocks opened after the set: %u\n", newer);
+    /* the set's block statuses (page 10) against the flash: erased since, though not FREE */
+    static uint8_t st10[MAX_PAGE];
+    unsigned erased = 0, shown = 0;
+    if (ctx_plain(C->sb, C->set_off + 10, st10, m) != 1)
+        return;
+    printf("  erased since the set, though not FREE in it:");
+    for (uint32_t sb = 0; sb < NSB && sb < G.c->page; sb++)
+        if (st10[sb] != 0xff && yv_read(sb * PPSB, ybuf, m, NULL) == 2) {
+            erased++;
+            if (shown++ < 8)
+                printf(" %u (status %02x)", sb, st10[sb]);
+        }
+    printf("%s %u block(s)\n", erased > 8 ? " ..." : "", erased);
+}
+
 static int ctl_find(struct ctl *C, int verbose)
 {
     static uint8_t dec[MAX_PAGE];
@@ -594,6 +642,8 @@ static int ctl_find(struct ctl *C, int verbose)
     } else if (after >= PPSB) {
         return fprintf(stderr, "k48yaftl: no room for the marker after the set\n"), -1;
     }
+    if (verbose && C->marked)
+        ctx_after(C);
     if (verbose)
         printf("context: superblock %u, set at %u (%u pages, header +0x2c %u), W %08x; %s; next free page %u; %u "
                "marker(s) of iOS's match set page %u\n", C->sb, C->set_off, CTXN, C->hdr_n, C->W,
