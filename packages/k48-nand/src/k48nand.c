@@ -2512,10 +2512,11 @@ struct sbrec {
  * reading the flash again; true of the flash until anything is programmed or erased.  st:
  * the status of the first of its first TB pages that is not unreadable (1 readable, 2
  * erased; 0 when all are), off that page, type and usn its metadata's; btoc: a user
- * superblock whose BTOC pages read as a BTOC. */
+ * superblock whose BTOC pages read as a BTOC; scanned: one without, whose pages before the
+ * BTOC's were all read, pmax the highest usn among them that read (NONE: none). */
 struct sbinfo {
-    uint32_t usn;
-    uint8_t st, off, type, btoc;
+    uint32_t usn, pmax;
+    uint8_t st, off, type, btoc, scanned;
 };
 static struct sbinfo *sbinfo;
 
@@ -2641,7 +2642,7 @@ static int build_map(int verbose)
             continue;
         }
         if (sbinfo)
-            sbinfo[sb] = (struct sbinfo){ le32(m + 4), (uint8_t)st, (uint8_t)(off - 1), m[9], 0 };
+            sbinfo[sb] = (struct sbinfo){ le32(m + 4), NONE, (uint8_t)st, (uint8_t)(off - 1), m[9], 0, 0 };
         if (st == 2 || m[9] == 0xff) {
             nfree++;
             continue;
@@ -2683,11 +2684,16 @@ static int build_map(int verbose)
         types[ty]++;
         /* no BTOC: the superblock still being filled -- page by page */
         nopen++;
+        uint32_t pmax = NONE;
         for (int off = (int)nuserpg - 1; off >= 0; off--) {
             int st = read_vpn(sb * PPSB + off, pdata, m, NULL);
+            if (st == 1 && le32(m + 4) != NONE && (pmax == NONE || le32(m + 4) > pmax))
+                pmax = le32(m + 4);
             if (st == 1 && IS_USER(m[9]))
                 take(le32(m), sb * PPSB + off);
         }
+        if (sbinfo)
+            sbinfo[sb].scanned = 1, sbinfo[sb].pmax = pmax;
     }
     free(sbs);
     if (map_oom) {

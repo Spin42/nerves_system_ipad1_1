@@ -712,8 +712,13 @@ static int yw_init(struct yw *y, int verbose)
             newest_i = s, ni = u;
     }
     for (int k = 0; k < 2; k++) {
-        uint32_t s = k ? newest_i : y->newest[0];
-        for (uint32_t off = 0; s != NONE && off < PPSB; off++)
+        uint32_t s = k ? newest_i : y->newest[0], off = 0;
+        if (s != NONE && sbinfo && sbinfo[s].scanned) {    /* its user pages' usns already read */
+            if (sbinfo[s].pmax != NONE && sbinfo[s].pmax > maxu)
+                maxu = sbinfo[s].pmax;
+            off = NUSER;
+        }
+        for (; s != NONE && off < PPSB; off++)
             if (yv_read(s * PPSB + off, ybuf, m, NULL) == 1 && le32(m + 4) != NONE && le32(m + 4) > maxu)
                 maxu = le32(m + 4);
     }
@@ -985,9 +990,14 @@ static int sb_survey(void)
             st = yv_read(sb * PPSB + off, ybuf, m, NULL);
         if (st < 1)
             continue;
-        sbinfo[sb] = (struct sbinfo){ le32(m + 4), (uint8_t)st, (uint8_t)(off - 1), m[9], 0 };
-        if (st == 1 && m[9] != 0xff && IS_USER(m[9]))
-            sbinfo[sb].btoc = !gc_toc(sb, toc);
+        sbinfo[sb] = (struct sbinfo){ le32(m + 4), NONE, (uint8_t)st, (uint8_t)(off - 1), m[9], 0, 0 };
+        if (st != 1 || m[9] == 0xff || !IS_USER(m[9]) || (sbinfo[sb].btoc = !gc_toc(sb, toc)))
+            continue;
+        sbinfo[sb].scanned = 1;
+        for (uint32_t p = 0; p < NUSER; p++)
+            if (yv_read(sb * PPSB + p, ybuf, m, NULL) == 1 && le32(m + 4) != NONE &&
+                (sbinfo[sb].pmax == NONE || le32(m + 4) > sbinfo[sb].pmax))
+                sbinfo[sb].pmax = le32(m + 4);
     }
     return 0;
 }
