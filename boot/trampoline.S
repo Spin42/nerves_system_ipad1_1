@@ -125,14 +125,6 @@ finished:
 	dsb
 	isb
 
-	@ Paint iBoot's framebuffer blue: the trampoline runs.
-	ldr	r0, =0x4f6fc000
-	add	r1, r0, #0x300000
-	ldr	r2, =0x000000ff
-1:	str	r2, [r0], #4
-	cmp	r0, r1
-	bne	1b
-
 	@ Arm the watchdog so that the iPad resets, and returns to iOS, after
 	@ RESTART_SECONDS unless the kernel's watchdog driver, which finds it
 	@ running, takes it over: a kernel that hangs before that ends there.
