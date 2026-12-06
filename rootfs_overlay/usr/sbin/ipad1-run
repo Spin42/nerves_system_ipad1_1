@@ -1,7 +1,8 @@
 #!/bin/sh
 # erlinit's alternate-exec program: runs its arguments (nbtty and the Erlang
 # VM), then syncs the application partition, remounts it read-only, and
-# stops the flash server, waiting for it.
+# stops the flash server, waiting for it; a halt or power-off becomes a
+# power-off by iOS.
 #
 # The flash server behind every disk is a process, and erlinit stops every
 # process once the VM has exited, before it unmounts anything: what the
@@ -16,6 +17,20 @@ trap : INT QUIT HUP
 status=$?
 sync
 mount -o remount,ro /root 2>/dev/null
+# A halt or power-off (erlinit records which): Linux cannot power this iPad
+# off, so it asks iOS to (ipad-bootloader's one-shot request), and the server
+# restarts the iPad once it has stopped. If the request cannot be written,
+# the system halts as erlinit asks.
+kind=
+read -r kind < /run/erlinit.shutdown 2>/dev/null
+case "$kind" in
+halt | poweroff)
+    if fw_setenv ipad_boot_next poweroff; then
+        sync
+        : > /run/k48nand/restart
+    fi
+    ;;
+esac
 pid=
 read -r pid < /run/k48nand/serve.pid 2>/dev/null
 if [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null; then

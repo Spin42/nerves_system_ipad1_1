@@ -100,6 +100,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <sys/reboot.h>
 #endif
 
 #define T_CTX           0x20
@@ -2221,6 +2222,14 @@ static int cmd_serve(char **argv, int argc)
                 "alone; %u free superblocks at the end\n", (unsigned long long)gst.runs,
                 (unsigned long long)gst.victims, (unsigned long long)gst.moved, (unsigned long long)gst.failed,
                 YW.nfree);
+    /* `restart` in the working directory (the NAND tools' one, in RAM): the system shuts
+     * down to power off, which on this iPad goes through iOS, and the server, locked in
+     * memory, is the last process that may run once no disk answers */
+    if (!access("restart", F_OK)) {
+        fprintf(stderr, "k48yaftl: restarting, as asked\n");
+        sync();
+        reboot(RB_AUTOBOOT);
+    }
     return r;
 }
 #endif
