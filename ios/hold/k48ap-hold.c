@@ -57,6 +57,8 @@ double CFAbsoluteTimeGetCurrent(void);
 int IOPMSchedulePowerEvent(void *, void *, void *);
 mach_port_t IOPMFindPowerManagement(mach_port_t);
 int IOPMSleepSystem(mach_port_t);
+void *CFNumberCreate(void *, long, const void *);
+kern_return_t IORegistryEntrySetCFProperty(mach_port_t, const void *, const void *);
 void *IOServiceMatching(const char *);
 mach_port_t IOServiceGetMatchingService(mach_port_t, void *);
 kern_return_t IOServiceOpen(mach_port_t, mach_port_t, u32, mach_port_t *);
@@ -358,7 +360,15 @@ static void syslogd_pause(int stop)
  * log file, and a NAND write would make the set stale. */
 static int sleep_system(void)
 {
-	/* Spaced wakes: any wake after the hook starts the payload. */
+	/* The power manager wakes the iPad one second after it is asleep.  The
+	 * calendar wakes are the fallback: one that comes due while iOS falls
+	 * asleep is missed, so they are spaced; any wake after the hook starts
+	 * the payload. */
+	int relative = 1;
+	mach_port_t root = IOServiceGetMatchingService(0, IOServiceMatching("IOPMrootDomain"));
+	int w = root ? IORegistryEntrySetCFProperty(root,
+			CFStringCreateWithCString(0, "WakeRelativeToSleep", 0x08000100),
+			CFNumberCreate(0, 3 /* SInt32 */, &relative)) : -1;
 	static const unsigned char after[] = {6, 12, 20, 30, 45, 60, 90, 120};
 	void *type = CFStringCreateWithCString(0, "wake", 0x08000100);
 	void *id = CFStringCreateWithCString(0, "local.k48ap", 0x08000100);
@@ -366,7 +376,7 @@ static int sleep_system(void)
 	int n = 0;
 	for (u32 i = 0; i < sizeof(after); i++)
 		n += !IOPMSchedulePowerEvent(CFDateCreate(0, now + after[i]), id, type);
-	printf("%d wake timers scheduled\n", n);
+	printf("wake %d s after the sleep: %s; %d wake timers scheduled\n", relative, w ? "refused" : "set", n);
 	fflush(0);
 	syslogd_pause(1);
 	sync();
