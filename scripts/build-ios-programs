@@ -62,9 +62,9 @@ stub UIKit /System/Library/Frameworks/UIKit.framework/UIKit _UIApplicationMain
 stub IOKit /System/Library/Frameworks/IOKit.framework/Versions/A/IOKit _IOPMSchedulePowerEvent \
     _IOPMFindPowerManagement _IOPMSleepSystem _IOServiceMatching _IOServiceGetMatchingService \
     _IORegistryEntryCreateCFProperty _IORegistryEntryCreateCFProperties _IOObjectRelease \
-    _IOServiceOpen _IOServiceClose _IOConnectCallStructMethod
+    _IOServiceOpen _IOServiceClose _IOConnectCallStructMethod _IORegistryEntrySetCFProperty
 stub CoreFoundation /System/Library/Frameworks/CoreFoundation.framework/CoreFoundation \
-    _CFDateCreate _CFAbsoluteTimeGetCurrent _CFStringCreateWithCString _CFGetTypeID _CFStringGetTypeID \
+    _CFNumberCreate _CFDateCreate _CFAbsoluteTimeGetCurrent _CFStringCreateWithCString _CFGetTypeID _CFStringGetTypeID \
     _CFStringGetCString _CFRelease _CFDictionaryGetCount _CFDictionaryGetKeysAndValues _CFArrayGetCount \
     _CFArrayGetValueAtIndex _CFNumberGetTypeID _CFBooleanGetTypeID _CFDataGetTypeID _CFArrayGetTypeID \
     _CFDictionaryGetTypeID _CFNumberGetValue _CFBooleanGetValue _CFDataGetLength _CFDataGetBytePtr
