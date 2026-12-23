@@ -4,6 +4,9 @@
 
 * On a computer's USB port the battery no longer drains: the screen starts at
   half its range and the charger takes 500 mA (`ipad1-power`)
+* Flash reads go through the DMA controller and its AES engine, on both buses
+  at once
+* The processor's L2 cache is on
 
 ## v0.1.0
 

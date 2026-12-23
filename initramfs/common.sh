@@ -82,11 +82,14 @@ wait_for() { # path, tenths of a second
 # filesystem's pre-run script finds that directory again; its pid is in
 # serve.pid there, for the shutdown (ipad1-run). --carry: it keeps iOS's
 # FTL context current, so that iOS's next mount is a quick one.
+# K48NAND_DMA: reads through the DMA controller and its AES engine, in the
+# memory the device tree keeps for them; without that memory, or at the first
+# error, the server reads with the CPU.
 start_flash_server() {
     (
         echo -1000 > /proc/self/oom_score_adj
         cd "$nand_dir" || exit 1
-        exec setsid k48yaftl serve --carry Nerves:rw
+        K48NAND_DMA=1 exec setsid k48yaftl serve --carry Nerves:rw
     ) < /dev/null > "$nand_dir/serve.log" 2>&1 &
     server=$!
     echo "$server" > "$nand_dir/serve.pid"

@@ -63,6 +63,21 @@
 		reg = <0x40000000 0x0f6fc000>;
 	};
 
+	/* The last 1008 KiB of the RAM, kept out of the kernel's hands: the
+	 * buffers and command chains of the DMA controller (CDMA) for the
+	 * user-space NAND reader, which maps them through /dev/mem. */
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		dma-pool@4f600000 {
+			compatible = "k48,dma-pool";
+			reg = <0x4f600000 0x000fc000>;
+			no-map;
+		};
+	};
+
 	cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;

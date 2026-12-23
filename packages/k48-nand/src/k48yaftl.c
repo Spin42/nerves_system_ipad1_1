@@ -86,19 +86,23 @@
  * Build: tools/nand/build (tools/nand/out/k48yaftl).  Host tests:
  * test/test_k48yaftl.c (the BTOC through the reader's code) and
  * test/k48yaftl_sim.c (the engine and its GC on a model flash, iOS's
- * restore at random power cuts).
+ * restore at random power cuts) and test/k48serve_test.c (the NBD requests of
+ * serve against a model of the disk).
  */
 #define K48NANDW_LIB
 #include "k48nandw.c"
 
-#ifndef K48YAFTL_SIM
+#if !defined(K48YAFTL_SIM) || defined(K48YAFTL_SIM_SERVE)
 #include <arpa/inet.h>
 #include <endian.h>
 #include <linux/nbd.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#endif
+#ifndef K48YAFTL_SIM
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
-#include <sys/socket.h>
 #include <sys/wait.h>
 #include <sys/reboot.h>
 #endif
@@ -1848,7 +1852,8 @@ static int cmd_lwvm_apply(char **argv, int argc)
     return 0;
 }
 
-#ifndef K48YAFTL_SIM
+/* K48YAFTL_SIM_SERVE: the host test of the requests (test/k48serve_test.c) */
+#if !defined(K48YAFTL_SIM) || defined(K48YAFTL_SIM_SERVE)
 /* ---- serve: LwVM partitions as NBD devices ------------------------------------------------
  *
  *   k48yaftl serve PART[:rw|:ro] ...
@@ -1863,7 +1868,10 @@ static int cmd_lwvm_apply(char **argv, int argc)
  * from the flash); nothing is written before.  SIGTERM / SIGINT act at an operation
  * boundary (k48nand.c's held signals; the idle loop passes one every second): the request
  * in progress finishes, the devices are disconnected, and the open superblock stays as
- * the writer leaves one, for iOS's restore to take up to its first hole. */
+ * the writer leaves one, for iOS's restore to take up to its first hole.
+ *
+ * Nothing is read ahead of the kernel's requests: the CPU moves and decrypts every page,
+ * so a page nobody asked for costs its reader as much time as it could ever save. */
 
 #define SERVE_BUF       (1 << 20)
 #define YEXP_MAX        8
@@ -1877,7 +1885,6 @@ struct yexp {
 
 static struct yw YW;
 static uint64_t yst_rd, yst_wr;
-static int gc_dirfd = -1;
 
 static void on_stop(int s)
 {
@@ -1898,15 +1905,27 @@ static int read_full(int fd, void *buf, size_t n)
     return 0;
 }
 
-static int write_full(int fd, const void *buf, size_t n)
+/* a reply and its data in one system call: the kernel's receiver wakes once, with data
+ * to take */
+static int send_reply(int fd, const struct nbd_reply *rp, const void *buf, size_t n)
 {
-    for (size_t put = 0; put < n;) {
-        ssize_t r = write(fd, (const uint8_t *)buf + put, n - put);
+    struct iovec v[2] = { { (void *)rp, sizeof(*rp) }, { (void *)buf, n } };
+    for (int i = 0; i < 2;) {
+        if (!v[i].iov_len) {
+            i++;
+            continue;
+        }
+        ssize_t r = writev(fd, v + i, 2 - i);
         if (r < 0 && errno == EINTR)
             continue;
         if (r <= 0)
             return -1;
-        put += r;
+        for (int k = i; k < 2 && r; k++) {
+            size_t t = (size_t)r < v[k].iov_len ? (size_t)r : v[k].iov_len;
+            v[k].iov_base = (uint8_t *)v[k].iov_base + t;
+            v[k].iov_len -= t;
+            r -= t;
+        }
     }
     return 0;
 }
@@ -1935,6 +1954,142 @@ static int yexp_write(struct yexp *e, uint64_t off, const uint8_t *buf, uint32_t
     return 0;
 }
 
+static uint8_t sbuf[SERVE_BUF] __attribute__((aligned(4096)));
+
+/* What the requests cost, for `bench` (bench_poke), which turns the counting on: a clock
+ * read is a system call here. */
+static struct {
+    int on;
+    uint64_t rd_req, rd_bytes, rd_us, wr_req, wr_bytes, wr_us;
+    uint32_t rd_max;
+} yio;
+
+/* read_part, with SIGTERM and SIGINT left to the serving loop */
+static int yexp_read(struct yexp *e, uint64_t off, uint8_t *buf, uint32_t len)
+{
+    uint64_t t0 = yio.on ? now_us() : 0;
+    op_held = 1;
+    int r = read_part(e->p, off, buf, len);
+    op_held = 0;
+    if (r)
+        return EIO;
+    yst_rd += len;
+    if (yio.on) {
+        yio.rd_us += now_us() - t0;
+        yio.rd_req++;
+        yio.rd_bytes += len;
+        if (len > yio.rd_max)
+            yio.rd_max = len;
+    }
+    return 0;
+}
+
+/* one request: 0, or -1 when the socket is done */
+static int yexp_serve_one(struct yexp *e)
+{
+    uint8_t *buf = sbuf;
+    struct nbd_request rq;
+    struct nbd_reply rp = { htonl(NBD_REPLY_MAGIC), 0, { 0 } };
+    if (read_full(e->sock, &rq, sizeof(rq)) || ntohl(rq.magic) != NBD_REQUEST_MAGIC)
+        return -1;
+    memcpy(rp.handle, rq.handle, sizeof(rp.handle));
+    uint32_t type = ntohl(rq.type) & 0xffff, len = ntohl(rq.len);
+    uint64_t from = be64toh(rq.from);
+    int inside = len <= e->p->size && from <= e->p->size - len;
+    switch (type) {
+    case NBD_CMD_READ: {
+        int err = !inside ? EIO : 0;
+        if (!err && len > sizeof(sbuf) && !(buf = malloc(len)))
+            err = ENOMEM;
+        if (!err)
+            err = yexp_read(e, from, buf, len);
+        rp.error = htonl(err);
+        int r = send_reply(e->sock, &rp, buf, err ? 0 : len);
+        if (buf != sbuf)
+            free(buf);
+        return r;
+    }
+    case NBD_CMD_DISC:
+        return -1;
+    case NBD_CMD_WRITE: {
+        int ok = e->rw && len <= sizeof(sbuf) && inside;
+        for (uint32_t left = len, at = 0; left;) {     /* refused: the data swallowed */
+            uint32_t n = left < sizeof(sbuf) ? left : sizeof(sbuf);
+            if (read_full(e->sock, buf + (ok ? at : 0), n))
+                return -1;
+            left -= n;
+            at += n;
+        }
+        uint64_t t0 = yio.on ? now_us() : 0;
+        int err = !ok ? (e->rw ? EINVAL : EPERM) : yexp_write(e, from, buf, len);
+        rp.error = htonl(err);
+        if (yio.on && !err) {
+            yio.wr_us += now_us() - t0;
+            yio.wr_req++;
+            yio.wr_bytes += len;
+        }
+        break;
+    }
+    case NBD_CMD_FLUSH:                         /* every write is on the flash before its reply */
+        if (!e->rw)
+            rp.error = htonl(EPERM);
+        break;
+    default:
+        rp.error = htonl(EINVAL);
+    }
+    return send_reply(e->sock, &rp, NULL, 0);
+}
+
+/* `echo "OFF LEN" > bench` in the working directory (/run/k48nand), at the next quiet
+ * second: the requests counted since the last time, then, when LEN is not 0, LEN MiB at
+ * OFF MiB of the first partition read with no kernel in between, 1 MiB at a time, into
+ * bench.out.  Reads only; the device waits meanwhile, hence BENCH_MAX. */
+#define BENCH_MAX       64
+
+static void bench_poke(struct yexp *e)
+{
+    char b[32] = { 0 };
+    int fd = open("bench", O_RDONLY);
+    if (fd < 0)
+        return;
+    ssize_t r = read(fd, b, sizeof(b) - 1);
+    close(fd);
+    if (r <= 0)
+        return;                                 /* made, not written yet */
+    unlink("bench");
+    unsigned off = 0, len = 0, zero = 0, done = 0;
+    uint64_t us = 0;
+    int bad = sscanf(b, "%u %u", &off, &len) != 2 || len > BENCH_MAX || ((uint64_t)off + len) << 20 > e->p->size;
+    FILE *f = fopen("bench.tmp", "w");
+    if (!f)
+        return;
+    fprintf(f, "served: %llu reads, %llu KiB (largest %u KiB), %llu us in the driver; %llu writes, %llu KiB, %llu us\n",
+            (unsigned long long)yio.rd_req, (unsigned long long)(yio.rd_bytes >> 10), yio.rd_max >> 10,
+            (unsigned long long)yio.rd_us, (unsigned long long)yio.wr_req, (unsigned long long)(yio.wr_bytes >> 10),
+            (unsigned long long)yio.wr_us);
+    for (; !bad && done < len && !ystop; done++) {
+        uint64_t at = ((uint64_t)off + done) * sizeof(sbuf), t0;
+        for (uint32_t o = 0; o < sizeof(sbuf); o += G.c->page)
+            zero += part_vpn(e->p, at + o) == NONE;
+        t0 = now_us();
+        if (read_part(e->p, at, sbuf, sizeof(sbuf)))
+            bad = 1;
+        us += now_us() - t0;
+        op_boundary();
+    }
+    if (bad)
+        fprintf(f, "driver: refused or failed\n");
+    else if (done)
+        fprintf(f, "driver: %u MiB at %u MiB in %llu us, %llu KiB/s; %u pages never written (not read)\n", done, off,
+                (unsigned long long)us, (unsigned long long)done * 1024000000ull / (us ? us : 1), zero);
+    fclose(f);
+    rename("bench.tmp", "bench.out");
+    memset(&yio, 0, sizeof(yio));
+    yio.on = 1;
+}
+#endif
+
+#ifndef K48YAFTL_SIM
 static int yexp_attach(struct yexp *e, int idx)
 {
     int sv[2];
@@ -1988,61 +2143,11 @@ static void yexp_cap(int idx)
     }
 }
 
-/* one request: 0, or -1 when the socket is done */
-static int yexp_serve_one(struct yexp *e)
-{
-    static uint8_t sbuf[SERVE_BUF] __attribute__((aligned(8)));
-    uint8_t *buf = sbuf;
-    struct nbd_request rq;
-    struct nbd_reply rp = { htonl(NBD_REPLY_MAGIC), 0, { 0 } };
-    if (read_full(e->sock, &rq, sizeof(rq)) || ntohl(rq.magic) != NBD_REQUEST_MAGIC)
-        return -1;
-    memcpy(rp.handle, rq.handle, sizeof(rp.handle));
-    uint32_t type = ntohl(rq.type) & 0xffff, len = ntohl(rq.len);
-    uint64_t from = be64toh(rq.from);
-    switch (type) {
-    case NBD_CMD_READ: {
-        int r = 0;
-        if (len > sizeof(sbuf) && !(buf = malloc(len)))
-            rp.error = htonl(ENOMEM);
-        else if (from + len > e->p->size || read_part(e->p, from, buf, len))
-            rp.error = htonl(EIO);
-        else
-            yst_rd += len;
-        if (write_full(e->sock, &rp, sizeof(rp)) || (!rp.error && write_full(e->sock, buf, len)))
-            r = -1;
-        if (buf != sbuf)
-            free(buf);
-        return r;
-    }
-    case NBD_CMD_DISC:
-        return -1;
-    case NBD_CMD_WRITE: {
-        int ok = e->rw && len <= sizeof(sbuf) && from + len <= e->p->size;
-        for (uint32_t left = len, at = 0; left;) {     /* refused: the data swallowed */
-            uint32_t n = left < sizeof(sbuf) ? left : sizeof(sbuf);
-            if (read_full(e->sock, buf + (ok ? at : 0), n))
-                return -1;
-            left -= n;
-            at += n;
-        }
-        int err = !ok ? (e->rw ? EINVAL : EPERM) : yexp_write(e, from, buf, len);
-        rp.error = htonl(err);
-        break;
-    }
-    case NBD_CMD_FLUSH:                         /* every write is on the flash before its reply */
-        if (!e->rw)
-            rp.error = htonl(EPERM);
-        break;
-    default:
-        rp.error = htonl(EINVAL);
-    }
-    return write_full(e->sock, &rp, sizeof(rp));
-}
-
 /* `echo N > /run/ios/gc`: N victims given back now, however many are free.  Through a
  * descriptor of /run/ios taken at the start, which stays valid when the server outlives
  * a switch_root. */
+static int gc_dirfd = -1;
+
 static void gc_poke(struct yw *y)
 {
     char b[16] = { 0 };
@@ -2187,6 +2292,8 @@ static int cmd_serve(char **argv, int argc)
             continue;
         if (nr == 0 && want_rw)
             gc_poke(&YW);
+        if (nr == 0)
+            bench_poke(&ex[0]);
         int alive = 0;
         for (int i = 0; i < nex; i++) {
             if (pf[i].revents && ex[i].sock >= 0 && yexp_serve_one(&ex[i])) {

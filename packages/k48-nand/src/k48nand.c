@@ -42,6 +42,8 @@
  * `vfl` and the FTL commands switch to the other one when only it decrypts the
  * VSVFL contexts), -T N|t1 the ECC flag threshold for reads (default 15, as
  * iDroid and openiBoot read; t1 = correctable bits + 1, their write value).
+ * K48NAND_SEQ=0 in the environment: LwVM partition reads without the read
+ * pipeline (one block reset and one armed page per bus, as before it).
  *
  * READ ONLY, structurally:
  *  - every register write goes through wr() or pmgr_wr(), whose allowlists hold
@@ -504,9 +506,14 @@ static void hold_signals(void)
 }
 
 /* Called before each operation starts: a pending signal acts here, with the
- * previous operation complete. */
+ * previous operation complete.  Not while op_held is set: a run of page reads whose
+ * caller lets signals through itself saves two system calls a page. */
+static int op_held;
+
 static void op_boundary(void)
 {
+    if (op_held)
+        return;
     sigprocmask(SIG_UNBLOCK, &held_sigs, NULL);
     sigprocmask(SIG_BLOCK, &held_sigs, NULL);
 }
@@ -662,9 +669,13 @@ static void delay_us(unsigned us)
 /* h2fmi_reset: block reset (bit 31 of the FMI gate register, held 1 us there;
  * 5 us here; the A4's reset-capable gates include 0x27 and 0x29), FMI stop, FMC
  * on in SDR, timing. */
+#define NONE            0xffffffffu
+static int pipe_fmt[NBUS];      /* the read pipeline's page format is in the registers */
+
 static void fmi_reset(int bus)
 {
     uint32_t off = GATE_FMI(bus);
+    pipe_fmt[bus] = 0;
     if (trace)
         printf("  block reset FMI%d\n", bus);
     pmgr_wr(off, pmgr_rd(off) | 0x80000000u);
@@ -1276,6 +1287,10 @@ static int aesf_check(void)
     return 0;
 }
 
+/* ---- DMA: the CDMA engine takes the page and decrypts it ------------------------ */
+
+#include "k48dma.c"
+
 /* ---- ECC results ------------------------------------------------------------------ */
 
 struct eccres {
@@ -1370,6 +1385,7 @@ static void recover(int bus, int ce)
 {
     fprintf(stderr, "k48nand: FMI%d CE%d failed; registers, then a block reset:\n", bus, ce);
     dump_regs(bus);
+    k48dma_cancel(bus);
     ce_off(bus, ce);
     clear_irqs(bus);
     fmi_reset(bus);
@@ -1511,10 +1527,13 @@ static struct {
     uint32_t row;
 } ahead[NBUS];
 
+static void pipe_flush(int bus);
+
 static void read_ahead(int bus, int ce, uint32_t row)
 {
     if (trace || k48_dead || ahead[bus].on)
         return;
+    pipe_flush(bus);
     page_format(bus, G.datsiz);
     if (arm_page_read(bus, ce, row)) {
         recover(bus, ce);
@@ -1539,6 +1558,7 @@ static void advance_ahead(int bus)
     }
     wr(bus, B_FMI, FMI_CTRL, 3);
     ahead[bus].on = 2;
+    k48dma_begin(bus, ahead[bus].ce, ahead[bus].row, 1);        /* else the FIFO waits for the CPU */
 }
 
 /* the chip has fetched the page: nobody takes it */
@@ -1551,6 +1571,7 @@ static void drop_ahead(int bus)
     ahead[bus].on = 0;
     if (k48_dead)
         return;
+    k48dma_cancel(bus);
     if (on == 2)
         fmi_reset(bus);         /* ends the transfer, empties the FIFO */
     else if (page_ready(bus, &st)) {
@@ -1561,6 +1582,388 @@ static void drop_ahead(int bus)
     clear_irqs(bus);
 }
 
+/* ---- the read pipeline: the order of iOS's h2fmi_read_multi ------------------------
+ * (the IOP firmware's read state machine at 0x5030-0x5468)
+ *
+ * Each bus has a queue of the pages about to be read, in their order.  The
+ * first two may be armed (00 ADDR 30 sent), on different CEs; the head's
+ * transfer may be running.  A run starts with one block reset and one page
+ * format per bus; between its pages nothing is reset and no CE is deselected.
+ * When a page has been taken the bus goes on by itself, as iOS's interrupt
+ * handler does: the page after the next is armed, then the next page's
+ * transfer starts, so that tR runs under a transfer and a transfer under
+ * whatever the CPU does with the page before.
+ *
+ *   pipe_add      a page joins its bus's queue
+ *   pipe_advance  00 ADDR 30 for queued pages, as far as the rules allow
+ *   pipe_start    CE on, 70 polled by the FMC for bit 6, 00, FMI_CTRL 3,
+ *                 then the transfer engine's start
+ *   pipe_take     the engine's poll and finish: the page in the caller's
+ *                 buffers; transfer done, ECC results; pipe_advance, pipe_start
+ *
+ * A CE with a page armed gets nothing but 70 and 00 until its page is taken or
+ * the driver has seen it ready; a bus gets no command while a transfer runs on
+ * it.  Any failure ends the run with a block reset and the page is read again
+ * by the single-page path; after SEQ_MAX_FAILS of them the pipeline stays off.
+ *
+ * K48NAND_SEQ=0 in the environment keeps the single-page path with one page
+ * armed per bus (read_ahead) and a block reset per page. */
+#define SEQ_MAX_FAILS   3
+#define SEQ_PROVE       256     /* pages checked against the single-page path */
+#define SEQ_RECS        64
+#define PIPE_Q          4
+
+/* How a started page transfer reaches memory.  PIO below; a DMA engine sets
+ * pipe_xfer to its own three:
+ *   start   FMI_CTRL 3 has just been written for the bus's next page;
+ *   poll    1 when finish will not wait, 0 while the page is on its way, -1
+ *           failed; never blocks;
+ *   finish  the page's data and its META_BYTES of metadata into the caller's
+ *           buffers, 0 or -1; after it the FIFOs are empty and FMI_INTPND bit 1
+ *           (transfer done) is set or about to be.
+ * At most one page per bus is between start and finish. */
+struct pipe_xfer {
+    int (*start)(int bus);
+    int (*poll)(int bus);
+    int (*finish)(int bus, uint32_t *d32, uint8_t *meta);
+};
+
+static int seq_mode = -1;       /* -1 not decided, 0 off, 1 on */
+static int seq_hold;            /* the pipeline takes no page: seq_verify is reading */
+static unsigned seq_fails, seq_proved, seq_nrec, seq_pages;
+
+static struct rpipe {
+    int n;                      /* pages queued, p[0] the head */
+    int armed;                  /* of them, 00 ADDR 30 sent: 0 to 2 */
+    int fresh;                  /* of those, sent since pipe_ripe: counted from the last */
+    int xfer;                   /* the head's transfer has started */
+    int took_dma;               /* the page last taken came by DMA */
+    struct {
+        int ce;
+        uint32_t row, lpn;      /* lpn: the page's IV, or NONE */
+    } p[PIPE_Q];
+    const struct pipe_xfer *x;  /* what makes the head's transfer */
+} rpipe[NBUS];
+
+/* what the pipeline read, until seq_verify has read it again */
+static struct seqrec {
+    uint8_t bus, ce;
+    int8_t status, dma;         /* dma: the engine brought it; decrypted when plain */
+    uint8_t plain;
+    uint32_t row, lpn;
+    uint64_t hash;
+} seqrec[SEQ_RECS];
+
+static int seq_on(void)
+{
+    if (seq_mode < 0) {
+        seq_mode = 1;
+#ifndef K48NAND_KERNEL
+        const char *s = getenv("K48NAND_SEQ");
+        if (s && *s == '0')
+            seq_mode = 0;
+#endif
+    }
+    return seq_mode && !seq_hold && !trace && !k48_dead;
+}
+
+static void seq_off(const char *why)
+{
+    if (seq_mode)
+        fprintf(stderr, "k48nand: read pipeline off: %s\n", why);
+    seq_mode = 0;
+}
+
+/* 70, the FMC polling the status byte for bit 6; then the bare 00 back to data
+ * output (IOP 0x44c0, 0x45f0, 0x5200-0x5258) */
+static int pipe_ready(int bus, int ce)
+{
+    uint32_t p;
+    uint64_t t0 = 0;
+    ce_on(bus, ce);
+    wr(bus, B_FMC, FMC_IFCTRL, rd(bus, B_FMC, FMC_IFCTRL) & ~0x100000u);
+    wr(bus, B_FMC, FMC_RBBCFG, 0x40 | 0x40 << 8);
+    nand_cmd(bus, 0x70);
+    wr(bus, B_FMC, FMC_RWCTRL, 1);
+    if (wait_bits(bus, B_FMC, FMC_FSTATUS, 1, 1, 100000))
+        return -1;
+    clear_irqs(bus);
+    wr(bus, B_FMI, FMI_INTPND, 0x100);  /* no FMC event left from the page before */
+    wr(bus, B_FMC, FMC_DNUM, 0);
+    wr(bus, B_FMC, FMC_RWCTRL, 0x50);
+    wr(bus, B_FMC, FMC_INTMASK, 0x20);
+    wr(bus, B_FMI, FMI_INTEN, 0x100);
+    while (!((p = RAW(bus, B_FMI, FMI_INTPND)) & 0x100) && !(RAW(bus, B_FMC, FMC_FSTATUS) & 0x20))
+        if (!t0)
+            t0 = now_us();
+        else if (now_us() - t0 > 2000000) {
+            fprintf(stderr, "k48nand: FMI%d CE%d: no ready status: INTPND 0x%08x FSTATUS 0x%08x\n", bus, ce, p,
+                    RAW(bus, B_FMC, FMC_FSTATUS));
+            return -1;
+        }
+    clear_irqs(bus);
+    nand_cmd(bus, 0x0000);
+    wr(bus, B_FMC, FMC_RWCTRL, 0);
+    wr(bus, B_FMC, FMC_RWCTRL, 1);
+    return wait_bits(bus, B_FMC, FMC_FSTATUS, 1, 1, 100000);
+}
+
+/* A run failed: registers and a block reset; then every chip that had a page
+ * armed is waited for, so that the next 00 ADDR 30 finds it ready. */
+static void pipe_fail(int bus, int ce)
+{
+    struct rpipe old = rpipe[bus];
+    memset(&rpipe[bus], 0, sizeof(rpipe[bus]));
+    if (old.xfer && !k48_dead) {
+        dump_regs(bus);
+        k48dma_cancel(bus);
+        fmi_reset(bus);         /* the transfer ends before its CE goes off */
+    }
+    recover(bus, ce);
+    for (int i = 0; i < old.armed && !k48_dead; i++)
+        if (pipe_ready(bus, old.p[i].ce)) {
+            recover(bus, old.p[i].ce);
+            break;
+        }
+    if (!k48_dead) {
+        wr(bus, B_FMC, FMC_CECTRL, 0);
+        clear_irqs(bus);
+    }
+    if (++seq_fails >= SEQ_MAX_FAILS)
+        seq_off("it failed too often");
+}
+
+/* Ends the bus's run: a started transfer is stopped by a block reset, every
+ * armed page is waited for and left in its chip, no CE stays on. */
+static void pipe_flush(int bus)
+{
+    struct rpipe old = rpipe[bus];
+    memset(&rpipe[bus], 0, sizeof(rpipe[bus]));
+    if (k48_dead || !(old.n || pipe_fmt[bus]))
+        return;
+    if (old.xfer)
+        k48dma_cancel(bus);
+    if (old.xfer)
+        fmi_reset(bus);         /* ends the transfer, empties the FIFO */
+    for (int i = old.xfer ? 1 : 0; i < old.armed; i++)
+        if (pipe_ready(bus, old.p[i].ce)) {
+            recover(bus, old.p[i].ce);
+            return;
+        }
+    wr(bus, B_FMC, FMC_CECTRL, 0);
+    clear_irqs(bus);
+    pipe_fmt[bus] = 0;
+}
+
+/* 00 ADDR 30 (IOP 0x5490) for the queued pages that may have it now: none
+ * while a transfer runs, two armed at most, the second on another CE than the
+ * head's.  -1 when the bus failed. */
+static int pipe_advance(int bus)
+{
+    struct rpipe *P = &rpipe[bus];
+    while (!P->xfer && P->armed < P->n && P->armed < 2 && (!P->armed || P->p[1].ce != P->p[0].ce)) {
+        int ce = P->p[P->armed].ce;
+        if (!P->armed && !pipe_fmt[bus]) {
+            page_format(bus, G.datsiz);
+            pipe_fmt[bus] = 1;
+        }
+        ce_on(bus, ce);
+        set_row(bus, P->p[P->armed].row);
+        nand_cmd(bus, 0x3000);
+        wr(bus, B_FMC, FMC_RWCTRL, 0xb);
+        if (wait_bits(bus, B_FMC, FMC_FSTATUS, 0xb, 0xb, 100000)) {
+            pipe_fail(bus, ce);
+            return -1;
+        }
+        P->armed++;
+        P->fresh++;
+    }
+    return 0;
+}
+
+/* Every armed page has had other work done since its 00 ADDR 30: waiting for
+ * it now costs little. */
+static void pipe_ripe(int bus)
+{
+    rpipe[bus].fresh = 0;
+}
+
+/* A page that read_page will ask for joins its bus's queue; 1 when it is in
+ * it.  0 when the queue is full: the caller adds nothing more to this bus
+ * until that page is in, so that pages leave the queue in the order they are
+ * read. */
+static int pipe_add(int bus, int ce, uint32_t row, uint32_t lpn)
+{
+    struct rpipe *P = &rpipe[bus];
+    for (int i = 0; i < P->n; i++)
+        if (P->p[i].ce == ce && P->p[i].row == row)
+            return 1;
+    if (!seq_on() || P->n == PIPE_Q)
+        return 0;
+    P->p[P->n].ce = ce;
+    P->p[P->n].row = row;
+    P->p[P->n].lpn = lpn;
+    P->n++;
+    return !pipe_advance(bus) && P->n;
+}
+
+/* PIO: the CPU empties the FIFOs in finish */
+static int pio_start(int bus)
+{
+    return 0;
+}
+
+static int pio_poll(int bus)
+{
+    return 1;
+}
+
+static int pio_finish(int bus, uint32_t *d32, uint8_t *meta)
+{
+    for (unsigned i = 0; i < G.sectors * SECTOR / 4; i += 8) {
+        if (wait_fifo(bus))
+            return -1;
+        for (int k = 0; k < 8; k++)
+            d32[i + k] = fifo_word(bus);
+    }
+    for (int k = 0; k < META_BYTES; k++)
+        meta[k] = meta_byte(bus);
+    return 0;
+}
+
+static const struct pipe_xfer pipe_pio = { pio_start, pio_poll, pio_finish };
+static const struct pipe_xfer *pipe_xfer = &pipe_pio;
+
+/* The CDMA: the page is decrypted on its way when its LPN is known. */
+static int cdma_start(int bus)
+{
+    struct dma_key k = { rpipe[bus].p[0].lpn == NONE ? NULL : DK_USER, rpipe[bus].p[0].lpn };
+    return k48dma_start(bus, &k);
+}
+
+static int cdma_finish(int bus, uint32_t *d32, uint8_t *meta)
+{
+    return k48dma_end(bus, (uint8_t *)d32, meta);
+}
+
+static const struct pipe_xfer pipe_cdma = { cdma_start, k48dma_poll, cdma_finish };
+
+/* The head's transfer started (IOP 0x5258-0x5288): by PIO the FIFO holds the
+ * first of it and the controller stops there until the CPU takes it; a DMA
+ * channel takes all of it.  Without now, a head armed since pipe_ripe is left
+ * to its tR: the wait for it would keep the CPU from the other bus. */
+static int pipe_start(int bus, int now)
+{
+    struct rpipe *P = &rpipe[bus];
+    if (!P->armed || P->xfer || k48_dead || (!now && P->fresh == P->armed))
+        return 0;
+    if (pipe_ready(bus, P->p[0].ce)) {
+        pipe_fail(bus, P->p[0].ce);
+        return -1;
+    }
+    wr(bus, B_FMI, FMI_INTEN, 2);
+    wr(bus, B_FMI, FMI_CTRL, 3);
+    P->xfer = 1;
+    P->x = &pipe_cdma;          /* when it does not start, the FIFO is untouched */
+    if (P->x->start(bus) && (P->x = pipe_xfer)->start(bus)) {
+        pipe_fail(bus, P->p[0].ce);
+        return -1;
+    }
+    return 0;
+}
+
+/* The head page into the caller's buffers and its ECC verdict; then the bus
+ * goes on with the pages behind it.  -1 when the bus failed (block reset done,
+ * queue empty). */
+static int pipe_take(int bus, uint32_t *d32, uint8_t *meta, struct eccres *e)
+{
+    struct rpipe *P = &rpipe[bus];
+    int ce = P->p[0].ce, r;
+    uint64_t t0 = 0;
+    if (pipe_start(bus, 1))
+        return -1;
+    pipe_ripe(bus);
+    while (!(r = P->x->poll(bus)))
+        if (!t0)
+            t0 = now_us();
+        else if (now_us() - t0 > 100000)
+            r = -1;
+    if (r < 0 || P->x->finish(bus, d32, meta) ||
+        (P->x != &pipe_cdma && wait_bits(bus, B_FMI, FMI_INTPND, 2, 2, 100000))) { /* k48dma_end has waited */
+        k48dma_untag();
+        pipe_fail(bus, ce);
+        return -1;
+    }
+    ecc_collect(bus, G.sectors, e);
+    P->n--;
+    P->armed--;
+    P->xfer = 0;
+    P->took_dma = P->x == &pipe_cdma;
+    memmove(&P->p[0], &P->p[1], P->n * sizeof(P->p[0]));
+    if (!pipe_advance(bus) && seq_on())
+        pipe_start(bus, 0);     /* a failure here: this page is good, the next is read alone */
+    return 0;
+}
+
+/* FNV-1a over the page and its metadata as the controller gave them */
+static uint64_t seq_hash(const uint8_t *data, const uint8_t *meta)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (unsigned i = 0; i < G.sectors * SECTOR; i++)
+        h = (h ^ data[i]) * 0x100000001b3ull;
+    for (unsigned i = 0; i < META_BYTES; i++)
+        h = (h ^ meta[i]) * 0x100000001b3ull;
+    return h;
+}
+
+/* a page the pipeline read, for seq_verify; when the table is full the
+ * pipeline takes no more pages until seq_verify has emptied it */
+static void seq_record(int bus, int ce, uint32_t row, const uint8_t *data, const uint8_t *meta, int status, int dma)
+{
+    struct seqrec *r = &seqrec[seq_nrec++];
+    r->bus = bus;
+    r->ce = ce;
+    r->row = row;
+    r->status = status;
+    r->dma = dma;
+    r->plain = dma_tag_ptr() == data;
+    r->lpn = dma_cur.seed;
+    r->hash = seq_hash(data, meta);
+    if (seq_nrec == SEQ_RECS)
+        seq_hold = 1;
+}
+
+static int read_page(int bus, int ce, uint32_t row, uint8_t *data, uint8_t *meta, int sector_mode,
+                     unsigned nsec, struct eccres *e, uint8_t *nstatus);
+
+/* The page the DMA engine has just delivered, read again by PIO and compared
+ * (k48dma_verify): the caller gets the PIO read's ECC results, and its page if
+ * the two differ. */
+static int verify_page(int bus, int ce, uint32_t row, uint8_t *data, uint8_t *meta, struct eccres *e,
+                       uint8_t *nstatus)
+{
+    static uint8_t vdata[MAX_PAGE] __attribute__((aligned(8)));
+    uint8_t vmeta[META_BYTES];
+    struct eccres de;
+    struct dma_key want = dma_cur;
+    void *tag = (void *)dma_tag_ptr();
+    int mode = dma_mode, r;
+    ecc_collect(bus, G.sectors, &de);
+    ce_off(bus, ce);
+    clear_irqs(bus);
+    dma_mode = 0;
+    k48dma_want(NULL, 0);
+    r = read_page(bus, ce, row, vdata, vmeta, 0, G.sectors, e, nstatus);
+    k48dma_want(want.dk, want.seed);
+    dma_mode = mode;
+    dma_tag_set(tag);
+    if (r)
+        return -1;
+    k48dma_verify(bus, data, meta, vdata, vmeta,
+                  de.status == e->status);      /* the corrected bits vary from read to read */
+    return 0;
+}
+
 /* One page through the ECC engine, by PIO.
  *   sector_mode 0: the page format of both A4 drivers (all sectors + 10 metadata
  *     bytes in one transfer); the CPU takes the data FIFO 8 words at a time
@@ -1568,6 +1971,9 @@ static void drop_ahead(int bus)
  *     its 8-word bursts -- then the metadata bytes, then waits for transfer done.
  *   sector_mode 1: one 1 KB sector per transfer, sector 0 with the metadata
  *     (Cascadia's fallback; unproven on the A4).
+ *     With DMA on (k48dma.c) the engine takes both FIFOs instead, and the page
+ *     comes back decrypted when the caller asked for that with k48dma_want;
+ *     an engine failure switches it off and the page is read again by PIO.
  *   nsec < sectors (sector mode only): stop after nsec sectors.
  * Returns -1 when the bus failed (registers dumped, block reset done), else 0 and
  * the ECC verdict in *e. */
@@ -1584,6 +1990,34 @@ static int read_page(int bus, int ce, uint32_t row, uint8_t *data, uint8_t *meta
     if (trace)
         printf("  READ FMI%d CE%d row 0x%06x (%s)\n", bus, ce, row, sector_mode ? "sector mode" : "page mode");
     memset(meta, 0, META_BYTES);
+    k48dma_untag();
+    if (rpipe[bus].n || pipe_fmt[bus]) {
+        struct rpipe *P = &rpipe[bus];
+        if (!sector_mode && P->armed && P->p[0].ce == ce && P->p[0].row == row && seq_on()) {
+            if (!pipe_take(bus, d32, meta, e)) {
+                *nstatus = 0x40;
+                seq_pages++;
+                if (e->status == 1 || e->status == 2) {
+                    if (seq_proved < SEQ_PROVE)
+                        seq_record(bus, ce, row, data, meta, e->status, rpipe[bus].took_dma);
+                    return 0;
+                }
+                /* uncorrectable: the single-page path has the last word */
+                pipe_flush(bus);
+                int bad = e->status;
+                if (read_page(bus, ce, row, data, meta, 0, nsec, e, nstatus))
+                    return -1;
+                if (e->status != bad && ++seq_fails >= SEQ_MAX_FAILS)
+                    seq_off("its pages read worse than single pages");
+                return 0;
+            }
+            /* the run failed and the bus was reset: the single-page path */
+            if (k48_dead)
+                return -1;
+            memset(meta, 0, META_BYTES);
+        } else
+            pipe_flush(bus);
+    }
     if (ahead[bus].on && !sector_mode && ahead[bus].ce == ce && ahead[bus].row == row) {
         started = ahead[bus].on == 2;
         ahead[bus].on = 0;
@@ -1599,6 +2033,20 @@ static int read_page(int bus, int ce, uint32_t row, uint8_t *data, uint8_t *meta
     if (!sector_mode) {
         if (!started)
             wr(bus, B_FMI, FMI_CTRL, 3);
+        if (k48dma_begin(bus, ce, row, 0) == 0) {
+            advance_ahead(bus ^ 1);
+            if (k48dma_end(bus, data, meta) == 0) {
+                if (!k48dma_verify_due(bus))
+                    goto collect;
+                return verify_page(bus, ce, row, data, meta, e, nstatus);
+            }
+            /* the engine is stopped and off: this page again, by PIO */
+            drop_ahead(bus ^ 1);
+            page_format(bus, G.datsiz);
+            if (start_page_read(bus, ce, row, nstatus))
+                goto fail;
+            wr(bus, B_FMI, FMI_CTRL, 3);
+        }
         for (unsigned i = 0; i < G.sectors * SECTOR / 4; i += 8) {
             if (i == G.sectors * SECTOR / 8)
                 advance_ahead(bus ^ 1);
@@ -1611,6 +2059,7 @@ static int read_page(int bus, int ce, uint32_t row, uint8_t *data, uint8_t *meta
             meta[k] = meta_byte(bus);
         if (wait_bits(bus, B_FMI, FMI_INTPND, 2, 2, 100000))
             goto fail;
+collect:
         nsec = G.sectors;
     } else {
         for (unsigned s = 0; s < nsec; s++) {
@@ -2351,7 +2800,6 @@ static int cmd_sig(int argc, char **argv)
 
 /* ---- VSVFL ------------------------------------------------------------------------ */
 
-#define NONE            0xffffffffu
 /* YAFTL page types are flags (openiBoot yaftl_common.h); iOS tests them with
  * masks, and pages carry more than one: compare with masks only. */
 #define T_INDEX         0x04
@@ -2638,6 +3086,44 @@ static void read_ahead_vpn(uint32_t vpn, uint32_t next)
 #endif
 }
 
+#define SEQ_WINDOW      6       /* the page about to be read and the five after it */
+
+/* The pipeline fed with the pages about to be read, in their order: on each bus
+ * up to the first one its queue does not take.  Then a bus with nothing in
+ * transfer starts its head. */
+static void pipe_feed(const uint32_t *vpn, const uint32_t *lpn, int n)
+{
+#ifndef K48NAND_FAKE_FLASH
+    int full[NBUS] = { 0 };
+    for (int b = 0; b < NBUS; b++)
+        pipe_ripe(b);
+    for (int i = 0; i < n; i++) {
+        int vce;
+        uint32_t row;
+        if (vpn[i] == NONE)
+            continue;
+        vpn_loc(vpn[i], &vce, &row);
+        if (!full[vce_bus[vce]] && !pipe_add(vce_bus[vce], vce_ce[vce], row, lpn[i]))
+            full[vce_bus[vce]] = 1;
+    }
+    for (int b = 0; b < NBUS; b++)
+        if (seq_on())
+            pipe_start(b, 0);
+#endif
+}
+
+/* vpn, which read_ahead_vpn may have armed, holds this LPN: the DMA engine
+ * may decrypt it on its way */
+static void want_ahead_vpn(uint32_t vpn, uint32_t lpn)
+{
+    int a;
+    uint32_t r;
+    if (vpn == NONE)
+        return;
+    vpn_loc(vpn, &a, &r);
+    k48dma_want_ahead(vce_bus[a], vce_ce[a], r, DK_USER, lpn);
+}
+
 static int read_vpn(uint32_t vpn, uint8_t *data, uint8_t m[META_BYTES], uint32_t *rowp)
 {
     int vce;
@@ -2904,7 +3390,10 @@ static int read_lpn(uint32_t lpn, uint8_t *out)
         memset(out, 0, G.c->page);
         return 0;
     }
+    k48dma_want(DK_USER, lpn);
     int st = read_vpn(vpn, pdata, m, NULL);
+    k48dma_want(NULL, 0);
+    int plain = k48dma_take(pdata, DK_USER, lpn);
     if (lpn == fault_lpn)
         st = -1;
     if (st != 1 || !IS_USER(m[9]) || le32(m) != lpn) {
@@ -2913,7 +3402,10 @@ static int read_lpn(uint32_t lpn, uint8_t *out)
                     lpn, vpn, st, m[9], le32(m));
         return -1;
     }
-    aesf_cbc(DK_USER, lpn, pdata, out, G.c->page);
+    if (plain)                                  /* the DMA engine's AES has done it */
+        memcpy(out, pdata, G.c->page);
+    else
+        aesf_cbc(DK_USER, lpn, pdata, out, G.c->page);
     return 0;
 }
 
@@ -3036,12 +3528,18 @@ static struct part *part_by_name(const char *name)
     return NULL;
 }
 
-static uint32_t part_vpn(const struct part *p, uint64_t off)
+static uint32_t page_lpn(const struct part *p, uint64_t off)
 {
     uint64_t c = off >> LW.chunk_bits;
     if (c >= p->nchunks || p->phys[c] == NO_CHUNK)
         return NONE;
-    return l2v_get((uint32_t)(((uint64_t)p->phys[c] * LW.chunk + (off & (LW.chunk - 1))) >> __builtin_ctz(G.c->page)));
+    return (uint32_t)(((uint64_t)p->phys[c] * LW.chunk + (off & (LW.chunk - 1))) >> __builtin_ctz(G.c->page));
+}
+
+static uint32_t part_vpn(const struct part *p, uint64_t off)
+{
+    uint32_t lpn = page_lpn(p, off);
+    return lpn == NONE ? NONE : l2v_get(lpn);
 }
 
 static int read_part_pages(struct part *p, uint64_t off, uint8_t *out, uint32_t len)
@@ -3055,13 +3553,24 @@ static int read_part_pages(struct part *p, uint64_t off, uint8_t *out, uint32_t 
             return -1;
         uint64_t d0 = (uint64_t)p->phys[c] * LW.chunk + (off & (LW.chunk - 1));
         uint32_t in = (uint32_t)(d0 & (pg - 1)), n = pg - in < len ? pg - in : len;
-        if (len > n) {                          /* both looked up before either is armed: */
-            uint32_t next = part_vpn(p, off + n);       /* a lookup may read the flash */
+        if (seq_on()) {                         /* all looked up before any is armed: */
+            uint32_t w[SEQ_WINDOW], l[SEQ_WINDOW];      /* a lookup may read the flash */
+            int k = 0;
+            for (uint64_t o = off - in; k < SEQ_WINDOW && o < off + len; o += pg, k++) {
+                l[k] = page_lpn(p, o);
+                w[k] = part_vpn(p, o);
+            }
+            pipe_feed(w, l, k);
+        } else if (len > n) {
+            uint32_t next = part_vpn(p, off + n);
             read_ahead_vpn(part_vpn(p, off), next);
+            want_ahead_vpn(next, page_lpn(p, off + n));
         }
-        if (read_lpn((uint32_t)(d0 >> pg_bits), page))
+        int whole = n == pg && !((uintptr_t)out & 7);   /* decrypted in place */
+        if (read_lpn((uint32_t)(d0 >> pg_bits), whole ? out : page))
             return -1;
-        memcpy(out, page + in, n);
+        if (!whole)
+            memcpy(out, page + in, n);
         out += n;
         off += n;
         len -= n;
@@ -3069,11 +3578,61 @@ static int read_part_pages(struct part *p, uint64_t off, uint8_t *out, uint32_t 
     return 0;
 }
 
+static void read_part_end(void)
+{
+    for (int b = 0; b < NBUS; b++) {
+        drop_ahead(b);
+        pipe_flush(b);
+    }
+}
+
+/* The pages the pipeline read since the last call, read again by the
+ * single-page path: 0 when each is the same page with the same ECC verdict.
+ * A difference turns the pipeline off for good. */
+static int seq_verify(void)
+{
+    static uint8_t page[MAX_PAGE] __attribute__((aligned(8)));
+    int bad = 0, mode = dma_mode;
+    seq_hold = 1;
+    dma_mode = 0;
+    for (unsigned i = 0; i < seq_nrec && !bad; i++) {
+        const struct seqrec *r = &seqrec[i];
+        struct eccres e;
+        uint8_t meta[META_BYTES], nst;
+        int fail = read_page(r->bus, r->ce, r->row, page, meta, 0, G.sectors, &e, &nst);
+        if (!fail && r->plain)
+            aesf_cbc(DK_USER, r->lpn, page, page, G.c->page);
+        if (fail || e.status != r->status || seq_hash(page, meta) != r->hash) {
+            fprintf(stderr, "k48nand: FMI%d CE%d row 0x%06x: the pipeline and the single-page path disagree\n",
+                    r->bus, r->ce, r->row);
+            bad = 1;
+            if (r->dma) {
+                dma_give_up("a pipelined page differs from its PIO read");
+                mode = 0;
+            }
+        }
+    }
+    dma_mode = mode;
+    if (bad)
+        seq_off("its pages are not those of the single-page path");
+    else if ((seq_proved += seq_nrec) >= SEQ_PROVE)
+        fprintf(stderr, "k48nand: read pipeline: %u pages read again by the single-page path, all the same\n",
+                seq_proved);
+    seq_nrec = 0;
+    seq_hold = 0;
+    return bad;
+}
+
+/* The first SEQ_PROVE pages the pipeline reads are read again before their
+ * request returns; if any differs the request is read again without it. */
 static int read_part(struct part *p, uint64_t off, uint8_t *out, uint32_t len)
 {
     int r = read_part_pages(p, off, out, len);
-    for (int b = 0; b < NBUS; b++)
-        drop_ahead(b);
+    read_part_end();
+    if (seq_nrec && seq_verify()) {
+        r = read_part_pages(p, off, out, len);
+        read_part_end();
+    }
     return r;
 }
 
@@ -3336,8 +3895,10 @@ static int cmd_ftl(const char *c, int argc, char **argv)
             perror(argv[1]);
             return 1;
         }
-        fprintf(stderr, "wrote %s: %llu MB of %s in %.1f s\n", argv[1], (unsigned long long)(size >> 20), argv[0],
-               (now_us() - t0) / 1e6);
+        double secs = (now_us() - t0) / 1e6;
+        fprintf(stderr, "wrote %s: %llu MB of %s in %.1f s, %.2f MiB/s; read pipeline %s, %u pages, %u failure(s)\n",
+                argv[1], (unsigned long long)(size >> 20), argv[0], secs, size / 1048576.0 / secs,
+                seq_mode > 0 ? "on" : "off", seq_pages, seq_fails);
         return 0;
     }
     return 1;
