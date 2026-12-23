@@ -125,6 +125,34 @@ finished:
 	dsb
 	isb
 
+	@ The 512 KiB L2 cache, which iBEC leaves off, set as the iOS kernel sets
+	@ it: the auxiliary control register first, while the cache is off. The
+	@ loop above wrote back what it held; invalidate it, as its contents are
+	@ undefined until it has been on.
+	mrc	p15, 0, r0, c1, c0, 1		@ ACTLR
+	bic	r0, r0, #0x2			@ L2EN
+	mcr	p15, 0, r0, c1, c0, 1
+	isb
+	mov	r1, #2				@ level 2, set 0, way 0
+7:	mcr	p15, 0, r1, c7, c6, 2		@ DCISW
+	add	r1, r1, #0x40			@ 1024 sets of 64 bytes
+	tst	r1, #0x10000
+	beq	7b
+	bic	r1, r1, #0x10000
+	adds	r1, r1, #0x20000000		@ 8 ways
+	bcc	7b
+	dsb
+	mrc	p15, 1, r1, c9, c0, 2		@ L2 auxiliary control
+	bic	r1, r1, #0x20000000
+	bic	r1, r1, #0x1c0			@ tag RAM latency
+	bic	r1, r1, #0xf			@ data RAM latency
+	orr	r1, r1, #0x10000000
+	orr	r1, r1, #0x600000		@ write allocation
+	mcr	p15, 1, r1, c9, c0, 2
+	orr	r0, r0, #0x2			@ L2EN
+	mcr	p15, 0, r0, c1, c0, 1
+	isb
+
 	@ Arm the watchdog so that the iPad resets, and returns to iOS, after
 	@ RESTART_SECONDS unless the kernel's watchdog driver, which finds it
 	@ running, takes it over: a kernel that hangs before that ends there.
