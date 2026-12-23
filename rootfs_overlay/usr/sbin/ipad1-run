@@ -30,6 +30,16 @@ halt | poweroff)
         : > /run/k48nand/restart
     fi
     ;;
+# A requested restart of firmware that has declared itself good: ipad-bootloader
+# must not count it as a failed start, however soon it comes. A request
+# that is already there stays.
+reboot)
+    slot=$(fw_printenv -n nerves_fw_active 2>/dev/null)
+    if [ "$(fw_printenv -n "$slot.nerves_fw_validated" 2>/dev/null)" = 1 ] &&
+        [ -z "$(fw_printenv -n ipad_boot_next 2>/dev/null)" ]; then
+        fw_setenv ipad_boot_next ok && sync
+    fi
+    ;;
 esac
 pid=
 read -r pid < /run/k48nand/serve.pid 2>/dev/null

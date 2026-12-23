@@ -1,9 +1,10 @@
 From: Marc Lainez <marc.lainez@gmail.com>
-Subject: [PATCH] Record a halt or power-off request in /run/erlinit.shutdown
+Subject: [PATCH] Record the requested shutdown in /run/erlinit.shutdown
 
 On the iPad 1, Linux cannot power the device off: a power-off becomes a
 restart through iOS, which is asked to shut down. The program that runs
 the VM reads the kind of shutdown from this file once the VM has exited.
+A VM that exits without a request leaves no file.
 
 Assisted-by: Claude:claude-opus-5-5
 ---
@@ -21,7 +22,7 @@ Assisted-by: Claude:claude-opus-5-5
      clock_gettime(CLOCK_MONOTONIC, &exit_info->shutdown_complete);
  }
  
-+// Leaves the kind of shutdown asked for ("halt" or "poweroff") in
++// Leaves the kind of shutdown asked for ("halt", "poweroff" or "reboot") in
 +// /run/erlinit.shutdown, for the program that runs the VM to read once the VM
 +// has exited.
 +static void record_shutdown(const char *kind)
@@ -45,7 +46,13 @@ Assisted-by: Claude:claude-opus-5-5
              wait_for_graceful_shutdown(pid, exit_info);
              break;
          } else if (rc == SIGTERM) {
-@@ -989,6 +1004,7 @@
+@@ -984,11 +999,13 @@
+             elog(ELOG_INFO, "Reboot requested");
+             read_reboot_args(exit_info->reboot_args, sizeof(exit_info->reboot_args));
+             exit_info->desired_reboot_cmd = exit_info->reboot_args[0] == '\0' ? LINUX_REBOOT_CMD_RESTART : LINUX_REBOOT_CMD_RESTART2;
++            record_shutdown("reboot");
+             wait_for_graceful_shutdown(pid, exit_info);
+             break;
          } else if (rc == SIGUSR2) {
              elog(ELOG_INFO, "Power off requested");
              exit_info->desired_reboot_cmd = LINUX_REBOOT_CMD_POWER_OFF;
