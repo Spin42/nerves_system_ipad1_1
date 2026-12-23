@@ -117,11 +117,17 @@ and `k48yaftl` (YAFTL writer, garbage collector, NBD server), from
 The initramfs runs:
 
     k48nand id
-    setsid k48yaftl serve --carry Nerves:rw &   # /dev/nbd0 = the Nerves disk
+    setsid k48yaftl serve --carry --trim Nerves:rw &   # /dev/nbd0 = the Nerves disk
 
 and the server keeps running after switch_root, in a session of its own,
 locked in memory and out of the OOM killer's reach. Every write is
 programmed and read back before it is acknowledged; nothing is cached.
+With `K48NAND_WRITE=3` a page is programmed on each of the four chip enables
+at once, loaded and encrypted by the DMA controller, as iOS does: 0.41 ms a
+page. A failure falls back to loads by the CPU, then to fewer chips.
+`--trim`: the filesystem's discards unmap pages, which the garbage
+collector then does not copy. Discards reach the flash with the context
+written at a clean end; `ipad1-pre-run` runs `fstrim` at each start.
 `/run/k48nand` (a tmpfs carried into the new root) holds the NAND tools'
 bus locks, so no second tool can reset the bus under the server.
 

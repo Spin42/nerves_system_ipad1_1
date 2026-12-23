@@ -85,11 +85,14 @@ wait_for() { # path, tenths of a second
 # K48NAND_DMA: reads through the DMA controller and its AES engine, in the
 # memory the device tree keeps for them; without that memory, or at the first
 # error, the server reads with the CPU.
+# K48NAND_WRITE=3: programs on all four chip enables at once, their pages
+# loaded and encrypted by the same engine. --trim: what the filesystem has
+# deleted is no longer copied by the garbage collector.
 start_flash_server() {
     (
         echo -1000 > /proc/self/oom_score_adj
         cd "$nand_dir" || exit 1
-        K48NAND_DMA=1 exec setsid k48yaftl serve --carry Nerves:rw
+        K48NAND_DMA=1 K48NAND_WRITE=3 exec setsid k48yaftl serve --carry --trim Nerves:rw
     ) < /dev/null > "$nand_dir/serve.log" 2>&1 &
     server=$!
     echo "$server" > "$nand_dir/serve.pid"
