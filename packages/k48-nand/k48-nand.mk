@@ -11,10 +11,10 @@ K48_NAND_LICENSE = GPL-2.0
 
 # k48yaftl includes k48nandw.c, which includes k48nand.c.
 define K48_NAND_BUILD_CMDS
-	$(TARGET_CC) $(TARGET_CFLAGS) -Wall -Wextra -Wno-unused-parameter $(TARGET_LDFLAGS) \
-		-o $(@D)/k48nand $(@D)/k48nand.c
+	$(TARGET_CC) $(TARGET_CFLAGS) -Wall -Wextra -Wno-unused-parameter -DK48NAND_NEON \
+		$(TARGET_LDFLAGS) -o $(@D)/k48nand $(@D)/k48nand.c $(@D)/k48aes-neon.S
 	$(TARGET_CC) $(TARGET_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
-		$(TARGET_LDFLAGS) -o $(@D)/k48yaftl $(@D)/k48yaftl.c
+		-DK48NAND_NEON $(TARGET_LDFLAGS) -o $(@D)/k48yaftl $(@D)/k48yaftl.c $(@D)/k48aes-neon.S
 endef
 
 define K48_NAND_INSTALL_TARGET_CMDS

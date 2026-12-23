@@ -395,9 +395,11 @@ static int status_read(int bus, int ce, uint8_t *st)
  * 0x4ad8 waits for them before writing (k93-nand-write.md 3.4, [?] until T2) */
 static int wait_room(int bus)
 {
-    uint64_t t0 = now_us();
+    uint64_t t0 = 0;
     while (!(RAW(bus, B_FMI, FMI_DBG0) & 0x18))
-        if (now_us() - t0 > 100000) {
+        if (!t0)
+            t0 = now_us();
+        else if (now_us() - t0 > 100000) {
             fprintf(stderr, "k48nandw: no FIFO room: FMI%d DBG0 0x%08x INTPND 0x%08x STAT 0x%08x\n", bus,
                     RAW(bus, B_FMI, FMI_DBG0), RAW(bus, B_FMI, FMI_INTPND), RAW(bus, B_FMI, FMI_STAT));
             return -1;

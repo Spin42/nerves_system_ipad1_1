@@ -354,14 +354,18 @@ static void sleep_ms(unsigned ms)
 }
 #endif
 
-/* poll (reg & mask) == want, then write want back (W1C), on a timeout too */
+/* poll (reg & mask) == want, then write want back (W1C), on a timeout too.
+ * The clock is read only once the first look has failed: reading it is a
+ * system call here (2 us), and a page has 128 FIFO waits. */
 static int wait_bits(int bus, int blk, uint32_t off, uint32_t mask, uint32_t want, uint32_t us)
 {
-    uint64_t t0 = now_us();
+    uint64_t t0 = 0;
     uint32_t v;
     int r = 0;
     while (((v = RAW(bus, blk, off)) & mask) != want)
-        if (now_us() - t0 > us) {
+        if (!t0)
+            t0 = now_us();
+        else if (now_us() - t0 > us) {
             fprintf(stderr, "k48nand: timeout: %s%d+0x%02x %s = 0x%08x, waiting for 0x%x/0x%x\n",
                     BLK_NAME[blk], bus, off, reg_name(blk, off), v, mask, want);
             r = -1;
@@ -377,9 +381,11 @@ static int wait_bits(int bus, int blk, uint32_t off, uint32_t mask, uint32_t wan
 /* FMI_DBG0 bits 3-4: data waiting in the FIFO (h2fmi_wait_dma_task_pending) */
 static int wait_fifo(int bus)
 {
-    uint64_t t0 = now_us();
+    uint64_t t0 = 0;
     while (!(RAW(bus, B_FMI, FMI_DBG0) & 0x18))
-        if (now_us() - t0 > 100000) {
+        if (!t0)
+            t0 = now_us();
+        else if (now_us() - t0 > 100000) {
             fprintf(stderr, "k48nand: FIFO timeout: FMI%d DBG0 0x%08x INTPND 0x%08x STAT 0x%08x\n", bus,
                     RAW(bus, B_FMI, FMI_DBG0), RAW(bus, B_FMI, FMI_INTPND), RAW(bus, B_FMI, FMI_STAT));
             return -1;
@@ -1122,6 +1128,40 @@ static uint32_t DK_USER[44], DK_META[44];
 
 #define GETU32(p)       ((uint32_t)(p)[0] << 24 | (uint32_t)(p)[1] << 16 | (uint32_t)(p)[2] << 8 | (p)[3])
 
+/* The kernel's bit-sliced NEON AES (k48aes-neon.S), eight blocks at a time:
+ * half the tables' time on the A4.  Its key schedule sits 16 bytes past a
+ * 32-byte boundary, and it changes d8-d15, which its caller must keep. */
+#ifdef K48NAND_NEON
+void aesbs_convert_key(uint8_t out[], const uint32_t rk[], int rounds);
+void aesbs_cbc_decrypt(uint8_t out[], const uint8_t in[], const uint8_t rk[], int rounds, int blocks,
+                       uint8_t iv[]);
+static struct bskey {
+    uint8_t pad[16], rk[16 + 9 * 128 + 16];
+} __attribute__((aligned(32))) BS_USER, BS_META;
+
+static void neon_key(const uint8_t key[16], struct bskey *k)
+{
+    uint64_t keep[8];
+    uint32_t rk[44];
+    uint8_t b[176];
+    aes_expand(key, b);
+    memcpy(rk, b, sizeof(rk));
+    __asm__ volatile("vstmia %0, {d8-d15}" : : "r"(keep) : "memory");
+    aesbs_convert_key(k->rk, rk, 10);
+    __asm__ volatile("vldmia %0, {d8-d15}" : : "r"(keep) : "memory");
+}
+
+static void neon_cbc(const struct bskey *k, uint8_t iv[16], const uint8_t *in, uint8_t *out, size_t len)
+{
+    uint64_t keep[8];
+    __asm__ volatile("vstmia %0, {d8-d15}" : : "r"(keep) : "memory");
+    aesbs_cbc_decrypt(out, in, k->rk, 10, (int)(len / 16), iv);
+    __asm__ volatile("vldmia %0, {d8-d15}" : : "r"(keep) : "memory");
+}
+#else
+#define neon_key(key, k)        ((void)0)
+#endif
+
 static void aesf_key(const uint8_t key[16], uint32_t dk[44])
 {
     uint8_t rk[176];
@@ -1152,6 +1192,8 @@ static void aesf_init(void)
     }
     aesf_key(KEY_USER, DK_USER);
     aesf_key(KEY_META, DK_META);
+    neon_key(KEY_USER, &BS_USER);
+    neon_key(KEY_META, &BS_META);
 }
 
 static void aesf_block(const uint32_t *rk, const uint8_t *in, uint32_t o[4])
@@ -1193,6 +1235,14 @@ static void aesf_cbc_p(const uint32_t *dk, uint32_t seed, uint32_t poly, const u
 
 static void aesf_cbc(const uint32_t *dk, uint32_t seed, const uint8_t *in, uint8_t *out, size_t len)
 {
+#ifdef K48NAND_NEON
+    if (len >= 16 && (dk == DK_USER || dk == DK_META)) {
+        uint8_t iv[16];
+        iv_for_poly(seed, iv_poly, iv);
+        neon_cbc(dk == DK_USER ? &BS_USER : &BS_META, iv, in, out, len);
+        return;
+    }
+#endif
     aesf_cbc_p(dk, seed, iv_poly, in, out, len);
 }
 
@@ -1213,6 +1263,16 @@ static int aesf_check(void)
             return -1;
         }
     }
+#ifdef K48NAND_NEON
+    for (int k = 0; k < 2; k++) {
+        aes_cbc_decrypt_p(k ? KEY_META : KEY_USER, 0x7654321u + k, iv_poly, in, a, sizeof(in));
+        aesf_cbc(k ? DK_META : DK_USER, 0x7654321u + k, in, b, sizeof(in));
+        if (memcmp(a, b, sizeof(a))) {
+            fprintf(stderr, "k48nand: NEON AES disagrees with the byte-wise one (case %d)\n", k);
+            return -1;
+        }
+    }
+#endif
     return 0;
 }
 
@@ -1372,10 +1432,10 @@ static void set_row(int bus, uint32_t row)
 /* 00 ADDR 30; 70 with the FMC polling the status byte for bit 6 (ready); the
  * bare 00 back to data output; transfer-done interrupt enabled as iDroid's
  * h2fmi_read_state_2 does.  The FMC event (INTPND bit 8) is polled, or the FMC's
- * own status-match bit (FSTATUS bit 5). */
-static int start_page_read(int bus, int ce, uint32_t row, uint8_t *nstatus)
+ * own status-match bit (FSTATUS bit 5).  In two halves: once armed, the chip
+ * fetches the page and the FMC polls it with no help from the CPU. */
+static int arm_page_read(int bus, int ce, uint32_t row)
 {
-    int r;
     ce_on(bus, ce);
     set_row(bus, row);
     nand_cmd(bus, 0x3000);
@@ -1393,6 +1453,12 @@ static int start_page_read(int bus, int ce, uint32_t row, uint8_t *nstatus)
     wr(bus, B_FMC, FMC_RWCTRL, 0x50);
     wr(bus, B_FMC, FMC_INTMASK, 0x20);
     wr(bus, B_FMI, FMI_INTEN, 0x100);
+    return 0;
+}
+
+static int page_ready(int bus, uint8_t *nstatus)
+{
+    int r;
     uint64_t t0 = now_us();
     uint32_t p, f;
     while (!((p = RAW(bus, B_FMI, FMI_INTPND)) & 0x100) && !((f = RAW(bus, B_FMC, FMC_FSTATUS)) & 0x20))
@@ -1417,6 +1483,11 @@ static int start_page_read(int bus, int ce, uint32_t row, uint8_t *nstatus)
     return 0;
 }
 
+static int start_page_read(int bus, int ce, uint32_t row, uint8_t *nstatus)
+{
+    return arm_page_read(bus, ce, row) || page_ready(bus, nstatus) ? -1 : 0;
+}
+
 /* block reset, ECC results and status cleared (h2fmi_clear_ecc_buf: RESULT 1,
  * PND 0x1a8), then the page format (h2fmi_set_format: FMI_CFG, DATSIZ, ECC_CFG) */
 static void page_format(int bus, uint32_t datsiz)
@@ -1429,6 +1500,65 @@ static void page_format(int bus, uint32_t datsiz)
     wr(bus, B_ECC, ECC_CFG, G.ecc_cfg);
     wr(bus, B_FMI, FMI_INTPND, 0xffffffff);
     wr(bus, B_FMC, FMC_RWCTRL, 0);
+}
+
+/* A page read armed ahead of its read_page, one per bus: while the CPU takes a
+ * page from one bus, the chip on the other fetches the next.  read_page
+ * finishes the one it is asked for and drops any other; read_part, the only
+ * one to arm, leaves none behind. */
+static struct {
+    int on, ce;                 /* on: 1 armed, 2 its transfer to the FIFO started too */
+    uint32_t row;
+} ahead[NBUS];
+
+static void read_ahead(int bus, int ce, uint32_t row)
+{
+    if (trace || k48_dead || ahead[bus].on)
+        return;
+    page_format(bus, G.datsiz);
+    if (arm_page_read(bus, ce, row)) {
+        recover(bus, ce);
+        return;                 /* read_page starts over and reports */
+    }
+    ahead[bus].on = 1;
+    ahead[bus].ce = ce;
+    ahead[bus].row = row;
+}
+
+/* the armed page's transfer started: the FIFO holds the first of it and the
+ * controller stops there until the CPU takes it */
+static void advance_ahead(int bus)
+{
+    uint8_t st;
+    if (ahead[bus].on != 1 || k48_dead)
+        return;
+    if (page_ready(bus, &st)) {
+        ahead[bus].on = 0;
+        recover(bus, ahead[bus].ce);
+        return;
+    }
+    wr(bus, B_FMI, FMI_CTRL, 3);
+    ahead[bus].on = 2;
+}
+
+/* the chip has fetched the page: nobody takes it */
+static void drop_ahead(int bus)
+{
+    uint8_t st;
+    int on = ahead[bus].on;
+    if (!on)
+        return;
+    ahead[bus].on = 0;
+    if (k48_dead)
+        return;
+    if (on == 2)
+        fmi_reset(bus);         /* ends the transfer, empties the FIFO */
+    else if (page_ready(bus, &st)) {
+        recover(bus, ahead[bus].ce);
+        return;
+    }
+    ce_off(bus, ahead[bus].ce);
+    clear_irqs(bus);
 }
 
 /* One page through the ECC engine, by PIO.
@@ -1447,18 +1577,31 @@ static int read_page(int bus, int ce, uint32_t row, uint8_t *data, uint8_t *meta
     uint32_t *d32 = (uint32_t *)data;
     uint32_t first = (G.datsiz & ~0xffu) | 1;
     uint32_t rest = (G.datsiz & 0x7ff00u) | 1;
+    int started = 0;
     op_boundary();
     if (k48_dead)
         return -1;
     if (trace)
         printf("  READ FMI%d CE%d row 0x%06x (%s)\n", bus, ce, row, sector_mode ? "sector mode" : "page mode");
     memset(meta, 0, META_BYTES);
-    page_format(bus, sector_mode ? first : G.datsiz);
-    if (start_page_read(bus, ce, row, nstatus))
-        goto fail;
+    if (ahead[bus].on && !sector_mode && ahead[bus].ce == ce && ahead[bus].row == row) {
+        started = ahead[bus].on == 2;
+        ahead[bus].on = 0;
+        *nstatus = 0x40;
+        if (!started && page_ready(bus, nstatus))
+            goto fail;
+    } else {
+        drop_ahead(bus);
+        page_format(bus, sector_mode ? first : G.datsiz);
+        if (start_page_read(bus, ce, row, nstatus))
+            goto fail;
+    }
     if (!sector_mode) {
-        wr(bus, B_FMI, FMI_CTRL, 3);
+        if (!started)
+            wr(bus, B_FMI, FMI_CTRL, 3);
         for (unsigned i = 0; i < G.sectors * SECTOR / 4; i += 8) {
+            if (i == G.sectors * SECTOR / 8)
+                advance_ahead(bus ^ 1);
             if (wait_fifo(bus))
                 goto fail;
             for (int k = 0; k < 8; k++)
@@ -2478,6 +2621,23 @@ static void vpn_loc(uint32_t vpn, int *vce, uint32_t *row)
     *row = row_of(&G, remap(*vce, conv(vbank / NCE, vblock)), vpage);
 }
 
+/* vpn's read armed, and next's when it is on the other bus */
+static void read_ahead_vpn(uint32_t vpn, uint32_t next)
+{
+#ifndef K48NAND_FAKE_FLASH
+    int a, b;
+    uint32_t ra, rb;
+    if (vpn == NONE || next == NONE)
+        return;
+    vpn_loc(vpn, &a, &ra);
+    vpn_loc(next, &b, &rb);
+    if (vce_bus[a] == vce_bus[b])
+        return;
+    read_ahead(vce_bus[a], vce_ce[a], ra);
+    read_ahead(vce_bus[b], vce_ce[b], rb);
+#endif
+}
+
 static int read_vpn(uint32_t vpn, uint8_t *data, uint8_t m[META_BYTES], uint32_t *rowp)
 {
     int vce;
@@ -2876,7 +3036,15 @@ static struct part *part_by_name(const char *name)
     return NULL;
 }
 
-static int read_part(struct part *p, uint64_t off, uint8_t *out, uint32_t len)
+static uint32_t part_vpn(const struct part *p, uint64_t off)
+{
+    uint64_t c = off >> LW.chunk_bits;
+    if (c >= p->nchunks || p->phys[c] == NO_CHUNK)
+        return NONE;
+    return l2v_get((uint32_t)(((uint64_t)p->phys[c] * LW.chunk + (off & (LW.chunk - 1))) >> __builtin_ctz(G.c->page)));
+}
+
+static int read_part_pages(struct part *p, uint64_t off, uint8_t *out, uint32_t len)
 {
     static uint8_t page[MAX_PAGE] __attribute__((aligned(8)));
     uint32_t pg = G.c->page;
@@ -2887,6 +3055,10 @@ static int read_part(struct part *p, uint64_t off, uint8_t *out, uint32_t len)
             return -1;
         uint64_t d0 = (uint64_t)p->phys[c] * LW.chunk + (off & (LW.chunk - 1));
         uint32_t in = (uint32_t)(d0 & (pg - 1)), n = pg - in < len ? pg - in : len;
+        if (len > n) {                          /* both looked up before either is armed: */
+            uint32_t next = part_vpn(p, off + n);       /* a lookup may read the flash */
+            read_ahead_vpn(part_vpn(p, off), next);
+        }
         if (read_lpn((uint32_t)(d0 >> pg_bits), page))
             return -1;
         memcpy(out, page + in, n);
@@ -2895,6 +3067,14 @@ static int read_part(struct part *p, uint64_t off, uint8_t *out, uint32_t len)
         len -= n;
     }
     return 0;
+}
+
+static int read_part(struct part *p, uint64_t off, uint8_t *out, uint32_t len)
+{
+    int r = read_part_pages(p, off, out, len);
+    for (int b = 0; b < NBUS; b++)
+        drop_ahead(b);
+    return r;
 }
 
 /* ---- commands: FTL ------------------------------------------------------------ */
