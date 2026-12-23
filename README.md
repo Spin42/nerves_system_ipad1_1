@@ -105,6 +105,25 @@ scripts/prepare --yes
 scripts/install --firmware path/to/firmware.fw root@IPAD-ADDRESS
 ```
 
+This part reaches iOS over the network, so iOS must be on your Wi-Fi: `IPAD-ADDRESS` is under
+Settings, Wi-Fi, the arrow next to the network's name. Tap the icon once to check that Nerves
+starts before going further.
+
+### Start Nerves at power-on
+
+As installed here, Nerves is started by hand from its icon. To start it at every power-on, with
+iOS reduced to a boot loader, install
+[ipad-bootloader](https://github.com/mlainez/ipad-bootloader#install-with-nerves) next, from
+normal iOS and over the USB cable:
+
+```sh
+git clone https://github.com/mlainez/ipad-bootloader
+cd ipad-bootloader
+./install        # "Use what is there": yes
+```
+
+Every restart, including the one after `mix upload`, then comes back to Nerves without a tap.
+
 Options of `prepare`: `--ipsw FILE` to use an IPSW you already have. Options
 of `install`: `--force-firmware` to start over, `--yes` to accept the warning
 without being asked, and the environment variable `IPAD_SSH` to change the
@@ -129,7 +148,8 @@ IPAD_SSH="ssh -i ~/.ssh/ipad -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgo
    ```
 
 To update the firmware, build it and upload it as usual (`mix upload`). The
-upload ends with a restart, which lands in iOS; tap **Nerves** again. The
+upload ends with a restart, which lands in iOS; tap **Nerves** again (with
+ipad-bootloader, it starts by itself). The
 new firmware gets one trial start. If it does not validate itself (the
 example does so once all its applications have started), the next start goes
 back to the previous firmware.
@@ -140,6 +160,7 @@ Without the screen, start Nerves from the computer:
 ssh root@IPAD-ADDRESS /usr/libexec/nerves-ipad1-helper boot
 ```
 
+With ipad-bootloader installed, use `ipad-boot boot nerves` there instead.
 `… helper check` reports what a start would do without doing it. The
 helper's log is `/var/log/nerves-ipad1.log` on iOS.
 
