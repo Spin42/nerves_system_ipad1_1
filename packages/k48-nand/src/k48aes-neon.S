@@ -17,7 +17,8 @@
 
 /*
  * From Linux 6.12's arch/arm/crypto/aes-neonbs-core.S: the key schedule and
- * CBC decryption, assembled for user space. The key schedule in memory starts
+ * CBC decryption, assembled for user space, and aesbs_cbc_encrypt8 around its
+ * aesbs_encrypt8. The key schedule in memory starts
  * 16 bytes past a 32-byte boundary.
  */
 
@@ -712,4 +713,77 @@ ENTRY(aesbs_cbc_decrypt)
 
 	pop		{r4-r6, pc}
 ENDPROC(aesbs_cbc_decrypt)
+
+	/*
+	 * aesbs_cbc_encrypt8(u8 out[], u8 const in[], u8 const rk[], int rounds,
+	 *		      int blocks, u8 const iv[128], unsigned stride)
+	 *
+	 * Eight CBC chains at once, one block of each per round: chain k reads
+	 * in + k * stride and writes out + k * stride, its IV is iv + 16 * k.
+	 * Between rounds the last ciphertexts stay in the registers
+	 * aesbs_encrypt8 leaves them in (chains 0-7: q0 q1 q4 q6 q3 q7 q2 q5).
+	 */
+	.align		4
+ENTRY(aesbs_cbc_encrypt8)
+	mov		ip, sp
+	push		{r4-r8, lr}
+	ldm		ip, {r5-r7}		// blocks, iv, stride
+
+	vld1.8		{q0}, [r6]!
+	vld1.8		{q1}, [r6]!
+	vld1.8		{q4}, [r6]!
+	vld1.8		{q6}, [r6]!
+	vld1.8		{q3}, [r6]!
+	vld1.8		{q7}, [r6]!
+	vld1.8		{q2}, [r6]!
+	vld1.8		{q5}, [r6]
+
+1:	mov		r8, r1
+	vld1.8		{q8}, [r8], r7
+	vld1.8		{q9}, [r8], r7
+	vld1.8		{q10}, [r8], r7
+	vld1.8		{q11}, [r8], r7
+	vld1.8		{q12}, [r8], r7
+	vld1.8		{q13}, [r8], r7
+	vld1.8		{q14}, [r8], r7
+	vld1.8		{q15}, [r8]
+	add		r1, r1, #16
+
+	veor		q8, q8, q0
+	veor		q9, q9, q1
+	veor		q10, q10, q4
+	veor		q11, q11, q6
+	veor		q12, q12, q3
+	veor		q13, q13, q7
+	veor		q14, q14, q2
+	veor		q15, q15, q5
+	vmov		q0, q8
+	vmov		q1, q9
+	vmov		q2, q10
+	vmov		q3, q11
+	vmov		q4, q12
+	vmov		q5, q13
+	vmov		q6, q14
+	vmov		q7, q15
+
+	mov		bskey, r2
+	mov		rounds, r3
+	bl		aesbs_encrypt8
+
+	mov		r8, r0
+	vst1.8		{q0}, [r8], r7
+	vst1.8		{q1}, [r8], r7
+	vst1.8		{q4}, [r8], r7
+	vst1.8		{q6}, [r8], r7
+	vst1.8		{q3}, [r8], r7
+	vst1.8		{q7}, [r8], r7
+	vst1.8		{q2}, [r8], r7
+	vst1.8		{q5}, [r8]
+	add		r0, r0, #16
+
+	subs		r5, r5, #1
+	bgt		1b
+
+	pop		{r4-r8, pc}
+ENDPROC(aesbs_cbc_encrypt8)
 .section .note.GNU-stack,"",%progbits

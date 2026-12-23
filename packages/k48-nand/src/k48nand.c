@@ -146,6 +146,18 @@ static int k48_dead;
 static int unwhiten = 1;
 static uint32_t timing[NBUS];   /* IF_CTRL to restore after a block reset */
 
+/* The writer's programs started and not yet waited for, one bit per bus (k48nandw.c,
+ * prog_begin); bus_settle() waits for the one on BUS, so that nothing else reaches a bus
+ * whose chip is programming.  Always 0 and NULL in the reader. */
+static unsigned bus_running;
+static void (*bus_settle)(int bus);
+
+static void settle(int bus)
+{
+    if (bus_running & 1u << bus && bus_settle)
+        bus_settle(bus);
+}
+
 #define POLY_A          0x80000061u     /* openiBoot, Cascadia, iphone-dataprotection */
 #define POLY_B          0x80000001u     /* iDroid h2fmi_aes_gen_iv */
 static uint32_t iv_poly = POLY_A;
@@ -178,6 +190,11 @@ void mmio_wr(int bus, int blk, uint32_t off, uint32_t v);
 uint8_t mmio_rd8(int bus, int blk, uint32_t off);
 #endif
 #define RAW(b, k, o)    mmio_rd(b, k, o)
+
+/* a page's worth of CPU work, for the clock of a host test that defines it */
+#ifndef cpu_work
+#define cpu_work(what)  ((void)0)
+#endif
 
 /* ---- register access, where the allowlists live ---------------------------- */
 
@@ -507,12 +524,13 @@ static void hold_signals(void)
 
 /* Called before each operation starts: a pending signal acts here, with the
  * previous operation complete.  Not while op_held is set: a run of page reads whose
- * caller lets signals through itself saves two system calls a page. */
+ * caller lets signals through itself saves two system calls a page.  Nor while a program
+ * runs on the other bus. */
 static int op_held;
 
 static void op_boundary(void)
 {
-    if (op_held)
+    if (op_held || bus_running)
         return;
     sigprocmask(SIG_UNBLOCK, &held_sigs, NULL);
     sigprocmask(SIG_BLOCK, &held_sigs, NULL);
@@ -1146,6 +1164,8 @@ static uint32_t DK_USER[44], DK_META[44];
 void aesbs_convert_key(uint8_t out[], const uint32_t rk[], int rounds);
 void aesbs_cbc_decrypt(uint8_t out[], const uint8_t in[], const uint8_t rk[], int rounds, int blocks,
                        uint8_t iv[]);
+void aesbs_cbc_encrypt8(uint8_t out[], const uint8_t in[], const uint8_t rk[], int rounds, int blocks,
+                        const uint8_t iv[128], unsigned stride);
 static struct bskey {
     uint8_t pad[16], rk[16 + 9 * 128 + 16];
 } __attribute__((aligned(32))) BS_USER, BS_META;
@@ -1393,6 +1413,7 @@ static void recover(int bus, int ce)
 
 static int nand_reset(int bus, int ce)
 {
+    settle(bus);
     op_boundary();
     if (k48_dead)
         return -1;
@@ -1411,6 +1432,7 @@ static int nand_read_id(int bus, int ce, uint8_t id[8])
 {
     uint32_t w[2] = { 0, 0 };
     int r = -1;
+    settle(bus);
     op_boundary();
     if (k48_dead)
         return -1;
@@ -1533,6 +1555,7 @@ static void read_ahead(int bus, int ce, uint32_t row)
 {
     if (trace || k48_dead || ahead[bus].on)
         return;
+    settle(bus);
     pipe_flush(bus);
     page_format(bus, G.datsiz);
     if (arm_page_read(bus, ce, row)) {
@@ -1795,6 +1818,7 @@ static void pipe_ripe(int bus)
 static int pipe_add(int bus, int ce, uint32_t row, uint32_t lpn)
 {
     struct rpipe *P = &rpipe[bus];
+    settle(bus);
     for (int i = 0; i < P->n; i++)
         if (P->p[i].ce == ce && P->p[i].row == row)
             return 1;
@@ -1984,6 +2008,7 @@ static int read_page(int bus, int ce, uint32_t row, uint8_t *data, uint8_t *meta
     uint32_t first = (G.datsiz & ~0xffu) | 1;
     uint32_t rest = (G.datsiz & 0x7ff00u) | 1;
     int started = 0;
+    settle(bus);
     op_boundary();
     if (k48_dead)
         return -1;
@@ -2090,6 +2115,7 @@ static int read_raw(int bus, int ce, uint32_t row, uint8_t *buf, uint8_t *nstatu
 {
     uint32_t *b32 = (uint32_t *)buf;
     unsigned spare = (G.c->spare + 3) & ~3u;
+    settle(bus);
     op_boundary();
     if (k48_dead)
         return -1;

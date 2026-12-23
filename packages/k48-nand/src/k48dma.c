@@ -59,10 +59,24 @@
  * write-combine for RAM pages), so neither L1 nor L2 ever holds a line of it,
  * and a dsb drains the write buffer before the engine is started.
  *
+ * Page loads for the writer (k48nandw.c), memory -> FIFO, are a second switch
+ * (dma_tx_mode, off by default) with values of their own:
+ *  - DCR bit 1, the rest of DCR, the channels, FIFOs and requests as for reads:
+ *    IOP 0x46c4 calls the same start for both, direction 1 when the command is
+ *    a write (+0x90 != 1), and 0x10d14-0x10e30 turns direction 1 into DCR | 2;
+ *    openiBoot dma_init_channel the same;
+ *  - filter CSR 0x30000 where a read has 0x20000: IOP 0x10124-0x10140 and
+ *    openiBoot dma_set_aes; the key registers are written alike both ways;
+ *  - the order: both channels started, then 80h and the address, then FMI_CTRL 5
+ *    (IOP 0x5edc-0x5f30, 0x6424); the metadata channel without a filter.
+ *  One page a load, from two buffers per bus (one being loaded, one being
+ *  filled) that no read can be sent to.
+ *
  * The engine cannot leave the pool: every chain is read back from the pool and
  * checked (addresses, lengths, links, total) before CAR and CSR are written;
  * cdma_wr() lets through only channels 5-8 (1 and 2 for the test), only their
- * FIFO addresses, only peripheral -> memory, only pool addresses for CAR; a
+ * FIFO addresses, only peripheral -> memory (but for a page load being set up,
+ * then only the values of that load), only pool addresses for CAR; a
  * failure stops every channel, waits for it and switches DMA off for the
  * process, as does exit and every catchable fatal signal.  A process killed
  * with SIGKILL leaves at most one page transfer armed, still pointing into
@@ -97,6 +111,12 @@ static void k48dma_cancel(int bus) { }
 static int k48dma_poll(int bus) { return -1; }
 static void k48dma_untag(void) { }
 static struct dma_key dma_cur;
+static int dma_tx_mode __attribute__((unused));
+static int k48dma_tx_ok(void) { return 0; }
+static int k48dma_tx_fill(int bus, int slot, const struct dma_key *k, const uint8_t *data, const uint8_t *meta) { return -1; }
+static int k48dma_tx_start(int bus, int slot, const struct dma_key *k) { return -1; }
+static int k48dma_tx_end(int bus) { return -1; }
+static void k48dma_tx_off(const char *why) { }
 static const uint8_t *dma_tag_ptr(void) { return NULL; }
 static void dma_tag_set(const uint8_t *p) { }
 static int k48dma_verify_due(int bus) { return 0; }
@@ -180,9 +200,19 @@ static uint32_t le32(const uint8_t *p);
 #define PM2M_DST        (PM2M + 0x3000u)
 #define SEG             0x20u
 
+/* Page loads: past what reads and the test use, two slots a bus, each laid out like a
+ * bus's quarter. */
+#define PTX(b, slot)    (POOL_MIN + (uint32_t)(b) * 0x8000u + (uint32_t)(slot) * 0x4000u)
+#define POOL_TX_MIN     (POOL_MIN + 0x10000u)
+#define DCR_OUT         0x00000002u             /* memory -> peripheral */
+
 static int dma_mode;            /* 1: read_page uses the engine */
 static int dma_ready;           /* setup done: 1 usable, -1 not */
 static int dma_gave_up;         /* a failure: PIO from here on */
+static int dma_tx_mode;         /* 1: the writer's page loads use the engine */
+static int dma_tx_ready;        /* their part of the pool: 1 usable, -1 not */
+static int dma_tx_bus = -1;     /* the bus a page load is being set up for, */
+static int dma_tx_slot;         /* and from which slot */
 static int dma_m2m_ok;          /* channels 1 and 2 may be written (the test) */
 static uint32_t pool_pa, pool_size;
 static uint8_t *pool;
@@ -241,10 +271,31 @@ static int dma_chan_ok(uint32_t ch)
     return (ch >= 5 && ch <= 8) || (dma_m2m_ok && (ch == CH_M2M_SRC || ch == CH_M2M_DST));
 }
 
+/* What decides where a transfer goes, while a page load is set up on dma_tx_bus: that
+ * load's values and no other. */
+static int cdma_tx_allowed(int filt, uint32_t n, uint32_t r, uint32_t v)
+{
+    int bus = dma_tx_bus;
+    if (filt)
+        return r == F_CSR && n == (uint32_t)CTX_FMI(bus) &&
+               v == ((uint32_t)CH_DATA(bus) << 8 | FILT_CBC | FILT_ENCRYPT | FILT_KEY);
+    if (n != (uint32_t)CH_DATA(bus) && n != (uint32_t)CH_META(bus))
+        return 0;
+    int meta = n == (uint32_t)CH_META(bus);
+    switch (r) {
+    case C_DCR: return v == ((meta ? DCR_META(bus) : DCR_DATA(bus)) | DCR_OUT);
+    case C_DBR: return v == (meta ? META_BYTES : G.c->page);
+    case C_CAR: return v == pool_pa + PTX(bus, dma_tx_slot) + (meta ? PB_CHAIN_M : PB_CHAIN_D);
+    }
+    return 0;
+}
+
 /* The only values this file writes to the CDMA and its filter. */
 static int cdma_wr_allowed(int filt, uint32_t off, uint32_t v)
 {
     uint32_t n = off >> 12, r = off & 0xfff;
+    if (dma_tx_bus >= 0 && (filt ? r == F_CSR : n && (r == C_DCR || r == C_DBR || r == C_CAR)))
+        return cdma_tx_allowed(filt, n, r, v);
     if (filt) {
         if (!(n == CTX_FMI(0) || n == CTX_FMI(1) || (dma_m2m_ok && n == CTX_M2M)))
             return 0;
@@ -269,7 +320,7 @@ static int cdma_wr_allowed(int filt, uint32_t off, uint32_t v)
             return v == CSR_STOP || v == CSR_DONE || (v & ~(CSR_CHAIN | CSR_GO)) == run;
         }
         case C_DBR: return v && v <= 0x2000 && !(v & 15);
-        case C_CAR: return pool_has(v, SEG) && !(v & (SEG - 1));
+        case C_CAR: return pool_has(v, SEG) && v - pool_pa < POOL_MIN && !(v & (SEG - 1));
         }
     else {
         int bus = (n - 5) / 2, meta = (n - 5) & 1;
@@ -280,7 +331,7 @@ static int cdma_wr_allowed(int filt, uint32_t off, uint32_t v)
         case C_DCR: return v == (meta ? DCR_META(bus) : DCR_DATA(bus));        /* never memory -> FIFO */
         case C_DAR: return v == FMI_PA(bus) + (meta ? FMI_META : FMI_DATA);
         case C_DBR: return meta ? v == META_BYTES : v && v <= MAX_PAGE && !(v & 0x3ff);
-        case C_CAR: return pool_has(v, SEG) && !(v & (SEG - 1));
+        case C_CAR: return pool_has(v, SEG) && v - pool_pa < POOL_MIN && !(v & (SEG - 1));
         }
     }
     return 0;
@@ -422,6 +473,21 @@ static int chain_check(uint32_t off, uint32_t total)
         pa = nxt;
     }
     return -1;
+}
+
+/* the chains of a page load on BUS from SLOT, read back from the pool: exactly the ones wanted */
+static int tx_chain_check(int bus, int slot, int meta, int aes)
+{
+    uint32_t base = PTX(bus, slot), o = base + (meta ? PB_CHAIN_M : PB_CHAIN_D);
+    if (aes) {
+        if (pool_get32(o) != pool_pa + o + SEG || pool_get32(o + 4) != CMD_IV)
+            return -1;
+        o += SEG;
+    }
+    return pool_get32(o) == pool_pa + o + SEG &&
+           pool_get32(o + 4) == (CMD_DATA | CMD_LAST | (aes ? CMD_AES | CMD_AES_FIRST : 0)) &&
+           pool_get32(o + 8) == pool_pa + base + (meta ? PB_META : PB_DATA) &&
+           pool_get32(o + 12) == (meta ? META_BYTES : G.c->page) && pool_get32(o + SEG + 4) == 0 ? 0 : -1;
 }
 
 static const uint8_t *dma_key_bytes(const uint32_t *dk)
@@ -686,7 +752,7 @@ static void dma_env(void)
 static int chan_start(int ch, uint32_t dcr, uint32_t dar, uint32_t dbr, uint32_t chain, int ctx)
 {
     uint32_t c = (uint32_t)ch << 12, csr;
-    if (chain_check(chain, dbr))
+    if (dma_tx_bus >= 0 ? tx_chain_check(dma_tx_bus, dma_tx_slot, ch == CH_META(dma_tx_bus), ctx != 0) : chain_check(chain, dbr))
         return -1;
     cdma_wr(0, c | C_CSR, CSR_STOP);
     /* An earlier transfer was cut short: clearing its error makes the channel
@@ -863,6 +929,7 @@ static int k48dma_poll(int bus)
  * word loads cost a bus access each */
 static void pool_copy(uint8_t *d, const uint8_t *s, uint32_t len)
 {
+    cpu_work(copy);
 #if defined(K48NAND_NEON) && defined(__arm__)
     for (; len; len -= 64)
         __asm__ volatile("vldmia %0!, {d0-d7}\n\tvstmia %1!, {d0-d7}" : "+r"(s), "+r"(d) : :
@@ -948,6 +1015,118 @@ static void k48dma_verify(int bus, uint8_t *data, uint8_t *meta, const uint8_t *
     memcpy(meta, vmeta, META_BYTES);
     dma_tag.p = NULL;
     dma_give_up("verification against PIO failed");
+}
+
+/* ---- page loads: memory -> FIFO, for k48nandw.c --------------------------------- */
+
+static void k48dma_tx_off(const char *why)
+{
+    if (dma_tx_mode)
+        fprintf(stderr, "k48nand: DMA: %s -- pages are loaded by PIO from here on\n", why);
+    dma_tx_mode = 0;
+}
+
+/* 1 when a page load may use the engine now */
+static int k48dma_tx_ok(void)
+{
+    if (!dma_tx_mode)
+        return 0;
+    dma_env();
+    if (!dma_mode || dma_ready != 1 || k48_dead)
+        return 0;
+    if (!dma_tx_ready) {
+        dma_tx_ready = -1;
+        if (pool_size >= POOL_TX_MIN) {
+            memset(pool + POOL_MIN, 0, POOL_TX_MIN - POOL_MIN);
+            for (uint32_t o = POOL_MIN; o < POOL_TX_MIN; o += 0x1000)
+                pool_put32(o + 0xffc, 0x6b343864u ^ o);
+            pool_sync();
+            dma_tx_ready = 1;
+            for (uint32_t o = POOL_MIN; o < POOL_TX_MIN; o += 0x1000)
+                if (pool_get32(o + 0xffc) != (0x6b343864u ^ o))
+                    dma_tx_ready = -1;
+        }
+        if (dma_tx_ready < 0)
+            k48dma_tx_off("the pool has no room for page loads");
+    }
+    return dma_tx_ready == 1;
+}
+
+/* DATA (a page), META and their chains into SLOT (0 or 1) of BUS, which no load is using:
+ * k48dma_tx_start sends them, encrypted when K has a key.  Neither is looked at after the
+ * call.  0, or -1: no engine. */
+static int k48dma_tx_fill(int bus, int slot, const struct dma_key *k, const uint8_t *data, const uint8_t *meta)
+{
+    const uint8_t *key = dma_key_bytes(k->dk);
+    uint32_t base = PTX(bus, slot & 1), o = base + PB_CHAIN_D, page = G.c->page;
+    uint8_t iv[16];
+    if (bus < 0 || bus >= NBUS || !k48dma_tx_ok())
+        return -1;
+    if (page > 0x3000 || (page & 63)) {
+        k48dma_tx_off("page size");
+        return -1;
+    }
+    pool_copy(pool + base + PB_DATA, data, page);
+    memcpy(pool + base + PB_META, meta, META_BYTES);
+    if (key) {
+        iv_for_poly(k->seed, iv_poly, iv);
+        o = seg_put(o, CMD_IV, 0, 0, iv);
+    }
+    o = seg_put(o, CMD_DATA | CMD_LAST | (key ? CMD_AES | CMD_AES_FIRST : 0), base + PB_DATA, page, NULL);
+    seg_put(o, 0, 0, 0, NULL);
+    o = seg_put(base + PB_CHAIN_M, CMD_DATA | CMD_LAST, base + PB_META, META_BYTES, NULL);
+    seg_put(o, 0, 0, 0, NULL);
+    return 0;
+}
+
+/* what k48dma_tx_fill put into SLOT, with the same K, to the FIFOs of BUS as soon as its
+ * FMI takes it.  0: the engine has it; -1: it does not, and is off when it was tried: the
+ * FIFOs may hold a part, and need a block reset. */
+static int k48dma_tx_start(int bus, int slot, const struct dma_key *k)
+{
+    const uint8_t *key = dma_key_bytes(k->dk);
+    uint32_t base = PTX(bus, slot & 1), page = G.c->page;
+    int r;
+    if (bus < 0 || bus >= NBUS || dma_fly[bus].on || !k48dma_tx_ok())
+        return -1;
+    pool_sync();
+    if (chan_clock_on(CH_DATA(bus)) || chan_clock_on(CH_META(bus))) {
+        dma_give_up("a channel's clock does not come on");
+        return -1;
+    }
+    dma_tx_bus = bus;
+    dma_tx_slot = slot & 1;
+    if (key) {
+        uint32_t f = (uint32_t)CTX_FMI(bus) << 12;
+        for (int i = 3; i >= 0; i--)
+            cdma_wr(1, f | (F_KEY + 4 * i), le32(key + 4 * i));
+        cdma_wr(1, f | F_CSR, (uint32_t)CH_DATA(bus) << 8 | FILT_CBC | FILT_ENCRYPT | FILT_KEY);
+    }
+    r = chan_start(CH_DATA(bus), DCR_DATA(bus) | DCR_OUT, FMI_PA(bus) + FMI_DATA, page, base + PB_CHAIN_D,
+                   key ? CTX_FMI(bus) : 0) ||
+        chan_start(CH_META(bus), DCR_META(bus) | DCR_OUT, FMI_PA(bus) + FMI_META, META_BYTES, base + PB_CHAIN_M, 0);
+    dma_tx_bus = -1;
+    if (r) {
+        dma_give_up("channel start for a page load");
+        return -1;
+    }
+    dma_fly[bus].on = 1;
+    dma_fly[bus].k = (struct dma_key){ NULL, 0 };
+    return 0;
+}
+
+/* The load on BUS, of which k48dma_poll has said 1: both channels empty and without an
+ * error.  -1: it is not whole (the engine is off), and no 10h may follow. */
+static int k48dma_tx_end(int bus)
+{
+    if (!dma_fly[bus].on)
+        return -1;
+    if (chan_done(CH_DATA(bus), 1000) || chan_done(CH_META(bus), 1000)) {
+        dma_give_up("a page load did not complete");
+        return -1;
+    }
+    dma_fly[bus].on = 0;
+    return 0;
 }
 
 /* the transfer on BUS, if any, is abandoned: the engine lets go of the FIFO */

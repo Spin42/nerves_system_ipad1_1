@@ -55,11 +55,14 @@
  *                                WRITES the LwVM table NEW to LPN 0 and its
  *                                backup LPN 4095, only if both hold OLD (or
  *                                NEW) now and NEW passes the check
- *   k48yaftl serve [--carry] PART[:rw|:ro] ...
+ *   k48yaftl serve [--carry] [--interleave[=1|=2]] [--dma-write] [--trim] [--idle-gc]
+ *                  PART[:rw|:ro] ...
  *                                /dev/nbd0.. for the named LwVM partitions
  *                                (System, Data, Linux, Nerves), read-only, or
  *                                for Linux and Nerves read-write: WRITES through
- *                                the engine and its GC until SIGTERM / SIGINT
+ *                                the engine and its GC until SIGTERM / SIGINT.
+ *                                --trim: takes the kernel's discards (fstrim);
+ *                                --idle-gc: the GC also works in quiet seconds
  *
  * Safety, structurally:
  *  - every program and erase goes through k48nandw.c's arm(): a block is
@@ -75,9 +78,9 @@
  *    one open at a time; the usn above every usn on the flash;
  *  - the last KEEP_FREE free superblocks are never taken, and a new data
  *    write leaves the GC two more (GC_FLOOR);
- *  - every LPN of new data is checked against the LwVM chunks this command
- *    allows (yw_put_enc): never Data; only the GC copies other LPNs, byte for
- *    byte;
+ *  - every LPN of new data, and every LPN trimmed, is checked against the LwVM
+ *    chunks this command allows (yw_put_enc, yw_trim): never Data; only the GC
+ *    copies other LPNs, byte for byte;
  *  - nothing is written when iOS's own newest user and BTOC pages carry other
  *    metadata than this tool writes (model_check).
  *
@@ -223,6 +226,80 @@ static void enc_init(void)
         EK_USER[i] = GETU32(rk + 4 * i);
 }
 
+/* N (1 to 8) user pages of LPNS, PLAIN and ENC contiguous: the USER key, each with its own
+ * LPN's IV.  A page is one CBC chain and cannot be split, but eight pages are eight chains:
+ * the bit-sliced NEON AES takes a block of each at a time.  ENC holds eight pages. */
+static void enc_user_pages(const uint32_t *lpns, const uint8_t *plain, uint8_t *enc, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++)
+        cpu_work(encrypt);
+    uint32_t pg = G.c->page;
+#ifdef K48NAND_NEON
+    static uint8_t few[8 * MAX_PAGE] __attribute__((aligned(16)));
+    if (n >= 4) {                               /* below, the tables are as fast */
+        uint64_t keep[8];
+        uint8_t iv[128];
+        for (unsigned k = 0; k < 8; k++)
+            iv_for(lpns[k < n ? k : 0], iv + 16 * k);
+        if (n < 8) {                            /* the idle chains take what FEW holds */
+            memcpy(few, plain, n * pg);
+            plain = few;
+        }
+        __asm__ volatile("vstmia %0, {d8-d15}" : : "r"(keep) : "memory");
+        aesbs_cbc_encrypt8(enc, plain, BS_USER.rk, 10, (int)(pg / 16), iv, pg);
+        __asm__ volatile("vldmia %0, {d8-d15}" : : "r"(keep) : "memory");
+        return;
+    }
+#endif
+    for (unsigned k = 0; k < n; k++)
+        aese_cbc(EK_USER, lpns[k], plain + k * pg, enc + k * pg, pg);
+}
+
+/* enc_user_pages against the table AES, for every N: 0 when alike */
+static int enc_user_check(void)
+{
+    static uint8_t in[8 * MAX_PAGE] __attribute__((aligned(16))), a[MAX_PAGE], b[8 * MAX_PAGE] __attribute__((aligned(16)));
+    uint32_t lpns[8], x = 0x48a4b17u, pg = G.c->page;
+    for (uint32_t i = 0; i < 8 * pg; i++) {
+        x = x * 1103515245u + 12345u;
+        in[i] = x >> 16;
+    }
+    for (unsigned n = 1; n <= 8; n++) {
+        for (unsigned k = 0; k < n; k++)
+            lpns[k] = (x = x * 1103515245u + 12345u) >> 10;
+        enc_user_pages(lpns, in, b, n);
+        for (unsigned k = 0; k < n; k++) {
+            aese_cbc(EK_USER, lpns[k], in + k * pg, a, pg);
+            if (memcmp(a, b + k * pg, pg))
+                return fprintf(stderr, "k48yaftl: page %u of %u encrypts differently in parallel\n", k, n), -1;
+        }
+    }
+    return 0;
+}
+
+/* ---- where the write path's time goes --------------------------------------------------
+ * Printed by serve when it ends and at the request `stats`.  The clock is a system call
+ * (2 us here), so it is read a few times a page, never per register. */
+
+enum { WR_DATA, WR_GC, WR_BTOC, WR_MARKER, WR_INDEX, WR_SET, WR_N };
+enum { WT_ENC, WT_LOAD, WT_WAIT, WT_BACK, WT_GCREAD, WT_OPEN, WT_ERASE, WT_REQ, WT_RECV, WT_N };
+static const char *const WR_NAME[WR_N] = { "data", "GC moves", "BTOC", "marker", "index", "context set" };
+static struct {
+    uint64_t pages[WR_N], us[WR_N][WT_N];
+    uint64_t begun, waited;             /* interleaved programs; those the CPU had to wait for */
+    uint64_t opens, looked, erases, gc_us, req[6], flushes, healed;
+    uint64_t trims, trimmed, trim_us;   /* trim requests, the pages they unmapped */
+    uint64_t idle_us, idle_stops;       /* the idle GC, and how often a request ended it */
+    int why;                            /* the reason of what is being written */
+} wst;
+
+static uint64_t wst_add(int what, uint64_t t0)
+{
+    uint64_t t = now_us();
+    wst.us[wst.why][what] += t - t0;
+    return t;
+}
+
 /* ---- what the tool writes: metadata (12 bytes, 10 stored) ---------------------------- */
 
 static void put_meta(uint8_t meta[12], uint32_t lpn, uint32_t usn, uint8_t b8, uint8_t type)
@@ -305,13 +382,31 @@ static int is_ctrl(uint32_t sb)
 /* ---- the flash under the write engine: the iPad's -- or, in K48YAFTL_SIM (the host
  * tests), a model of it that iOS's restore and the reader are checked against ---------- */
 
+/* a page for yv_prog_many */
+struct ypage {
+    const uint8_t *enc;                 /* as the flash holds it; NULL: PLAIN, encrypted by the engine */
+    const uint8_t *plain;
+    uint32_t lpn;
+    uint8_t meta[12];
+    int r;                              /* 0, or its failure; -ECANCELED: not begun */
+};
+
 #ifdef K48YAFTL_SIM
 static int yv_read(uint32_t vpn, uint8_t *raw, uint8_t m[META_BYTES], uint32_t *rowp);
 static uint32_t yv_row(uint32_t vpn);
 static int yv_prog(uint32_t vpn, const uint8_t *enc, const uint8_t meta[12]);
+static int yv_lane(uint32_t vpn);
+static int yv_prog_begin(uint32_t vpn, const uint8_t *enc, const uint8_t meta[12]);
+static int yv_prog_end(uint32_t vpn);
+static int yv_engine(void);
+static void yv_engine_off(const char *why);
+static void yv_prog_many(uint32_t vpn, struct ypage *p, unsigned n, void (*idle)(void));
+static void yv_feed(uint32_t vpn, const uint32_t *lpns, unsigned n);
+static void yv_fed(void);
 static int yv_erase(uint32_t sb);
 static int yv_free_ok(uint32_t sb);
 static int yv_free_full(uint32_t sb);
+static int yv_free_part(uint32_t sb, uint32_t off, uint32_t n);
 static void yv_allow(uint32_t vpn);
 #else
 static int yv_read(uint32_t vpn, uint8_t *raw, uint8_t m[META_BYTES], uint32_t *rowp)
@@ -341,6 +436,87 @@ static int yv_prog(uint32_t vpn, const uint8_t *enc, const uint8_t meta[12])
         fprintf(stderr, "k48yaftl: program of vpn %u (vCE %d block %u row 0x%x) failed: %d, status 0x%02x\n", vpn,
                 vce, pblk, row, r, nst);
     return r;
+}
+
+/* the bus VPN's chip is on: one program at a time on each */
+static int yv_lane(uint32_t vpn)
+{
+    return vce_bus[vpn % PPSB % TB % NCE];
+}
+
+/* yv_prog in two halves: the page loaded and its program begun (0, or an error and
+ * nothing programmed); then its result */
+static int yv_prog_begin(uint32_t vpn, const uint8_t *enc, const uint8_t meta[12])
+{
+    int vce, rem;
+    uint32_t pblk, row;
+    uint8_t mw[META_BYTES];
+    vpn_where(vpn, &vce, &pblk, &row, &rem);
+    meta_unwhiten(meta, mw, row);
+    int r = prog_begin(vce, pblk, row, enc, mw);
+    if (r)
+        fprintf(stderr, "k48yaftl: loading vpn %u (vCE %d block %u row 0x%x) failed: %d\n", vpn, vce, pblk, row, r);
+    return r;
+}
+
+static int yv_prog_end(uint32_t vpn)
+{
+    uint8_t nst = 0;
+    int r = prog_end(yv_lane(vpn), &nst);
+    if (r)
+        fprintf(stderr, "k48yaftl: program of vpn %u failed: %d, status 0x%02x\n", vpn, r, nst);
+    return r;
+}
+
+/* 1 when the DMA engine loads pages, and encrypts new data on the way */
+static int yv_engine(void)
+{
+    return k48dma_tx_ok();
+}
+
+static void yv_engine_off(const char *why)
+{
+    k48dma_tx_off(why);
+}
+
+/* pages VPN.. of one superblock programmed, up to one on every CE at once (prog_many);
+ * every chip is idle again when it returns */
+static void yv_prog_many(uint32_t vpn, struct ypage *p, unsigned n, void (*idle)(void))
+{
+    struct wpage w[LANE_PAGES];
+    memset(w, 0, sizeof(w));
+    for (unsigned i = 0; i < n && i < LANE_PAGES; i++) {
+        int rem;
+        vpn_where(vpn + i, &w[i].vce, &w[i].blk, &w[i].row, &rem);
+        meta_unwhiten(p[i].meta, w[i].meta, w[i].row);
+        w[i].data = p[i].enc ? p[i].enc : p[i].plain;
+        w[i].k = (struct dma_key){ p[i].enc ? NULL : DK_USER, p[i].lpn };
+    }
+    prog_many(w, n, idle);
+    for (unsigned i = 0; i < n; i++) {
+        p[i].r = w[i].r;
+        if (w[i].r && w[i].r != -ECANCELED)
+            fprintf(stderr, "k48yaftl: program of vpn %u (vCE %d block %u row 0x%x) failed: %d, status 0x%02x\n",
+                    vpn + i, w[i].vce, w[i].blk, w[i].row, w[i].r, w[i].nst);
+    }
+}
+
+/* pages VPN.. are about to be read in order: both buses start on them.  LPNS: what the
+ * reads will ask each decrypted for, NONE: as stored. */
+static void yv_feed(uint32_t vpn, const uint32_t *lpns, unsigned n)
+{
+    uint32_t v[LANE_PAGES];
+    for (unsigned i = 0; i < n; i++)
+        v[i] = vpn + i;
+    pipe_feed(v, lpns, (int)n);
+}
+
+/* nothing fed stays queued; the pipeline's first pages are read again by its proof */
+static void yv_fed(void)
+{
+    read_part_end();
+    if (seq_nrec)
+        seq_verify();
 }
 
 /* the marker's block: cleared by ctl_find's checks of the page (yw_mark) */
@@ -393,6 +569,26 @@ static int yv_free_full(uint32_t sb)
     return 1;
 }
 
+#define FREE_FEED       8               /* pages yv_free_part tells the pipeline of ahead */
+
+/* yv_free_full for pages OFF.. (N of them) of SB, through the read pipeline: both buses at
+ * once.  Every page's status is the controller's for that page's read, as there. */
+static int yv_free_part(uint32_t sb, uint32_t off, uint32_t n)
+{
+    static const uint32_t raw[FREE_FEED] = { NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE };
+    uint8_t m[META_BYTES];
+    int st = 2;
+    k48dma_want(NULL, 0);
+    for (uint32_t end = off + n; off < end && st == 2; off++) {
+        yv_feed(sb * PPSB + off, raw, end - off < FREE_FEED ? end - off : FREE_FEED);
+        st = read_vpn(sb * PPSB + off, pdata, m, NULL);
+    }
+    yv_fed();
+    if (st != 2)
+        printf("superblock %u: page %u is not erased (status %d): not taken\n", sb, off - 1, st);
+    return st == 2;
+}
+
 /* every bank's block of SB erased, its first and last page reading erased after it; never
  * a control superblock, nothing when a bank's block is below 20 (VSVFL contexts) */
 static int yv_erase(uint32_t sb)
@@ -427,7 +623,18 @@ static int yv_erase(uint32_t sb)
 
 static uint8_t ybuf[MAX_PAGE] __attribute__((aligned(8)));
 
-static int verify_vpn(uint32_t vpn, const uint8_t *plain, const uint8_t meta[12], const uint32_t *dk, uint32_t seed)
+/* yv_prog, counted */
+static int yw_prog(int why, uint32_t vpn, const uint8_t *enc, const uint8_t meta[12])
+{
+    uint64_t t0 = now_us();
+    wst.why = why;
+    int r = yv_prog(vpn, enc, meta);
+    wst_add(WT_WAIT, t0);
+    wst.pages[why]++;
+    return r;
+}
+
+static int verify_vpn_(uint32_t vpn, const uint8_t *plain, const uint8_t meta[12], const uint32_t *dk, uint32_t seed)
 {
     static uint8_t raw[MAX_PAGE] __attribute__((aligned(8))), dec[MAX_PAGE];
     uint8_t m[META_BYTES];
@@ -443,8 +650,16 @@ static int verify_vpn(uint32_t vpn, const uint8_t *plain, const uint8_t meta[12]
     return 0;
 }
 
+static int verify_vpn(uint32_t vpn, const uint8_t *plain, const uint8_t meta[12], const uint32_t *dk, uint32_t seed)
+{
+    uint64_t t0 = now_us();
+    int r = verify_vpn_(vpn, plain, meta, dk, seed);
+    wst_add(WT_BACK, t0);
+    return r;
+}
+
 /* a page as it was programmed, byte for byte (the GC's raw copies) */
-static int verify_raw(uint32_t vpn, const uint8_t *raw, const uint8_t meta[12])
+static int verify_raw_(uint32_t vpn, const uint8_t *raw, const uint8_t meta[12])
 {
     static uint8_t got[MAX_PAGE] __attribute__((aligned(8)));
     uint8_t m[META_BYTES];
@@ -454,6 +669,14 @@ static int verify_raw(uint32_t vpn, const uint8_t *raw, const uint8_t meta[12])
     if (memcmp(m, meta, META_BYTES) || memcmp(got, raw, G.c->page))
         return fprintf(stderr, "k48yaftl: vpn %u reads back differently\n", vpn), -1;
     return 0;
+}
+
+static int verify_raw(uint32_t vpn, const uint8_t *raw, const uint8_t meta[12])
+{
+    uint64_t t0 = now_us();
+    int r = verify_raw_(vpn, raw, meta);
+    wst_add(WT_BACK, t0);
+    return r;
 }
 
 /* ---- the control state ------------------------------------------------------------------
@@ -675,6 +898,29 @@ static int ctl_find(struct ctl *C, int verbose)
 }
 
 #include "k48ctx.c"
+
+/* serve --interleave[=N], or the request `interleave` (stats_poke).  1: programs overlap on
+ * the two buses (yw_run); 2: on every CE (yw_lanes); with both yw_open looks only at
+ * superblocks not known to be in use.  0: one page at a time, each programmed and read back
+ * before the next is loaded. */
+static int yw_interleave;
+
+/* K48NAND_WRITE in the environment, for init scripts: 0 (or none) serial, 1 and 2 as
+ * --interleave=1 and 2, 3 as 2 with --dma-write (which needs K48NAND_DMA=1 too).  Options
+ * on the command line go over it. */
+static void write_env(void)
+{
+    const char *e = getenv("K48NAND_WRITE");
+    if (!e || !*e)
+        return;
+    if (*e < '0' || *e > '3' || e[1]) {
+        fprintf(stderr, "k48yaftl: K48NAND_WRITE=%s is not 0 to 3: serial writes\n", e);
+        return;
+    }
+    yw_interleave = *e == '3' ? 2 : *e - '0';
+    dma_tx_mode = *e == '3';
+}
+
 #include "k48carry.c"
 
 /* ---- checks against iOS's own pages (hardware) ---------------------------------------- */
@@ -711,22 +957,34 @@ struct yw {
     struct ctl C;
     uint32_t base;                      /* next usn */
     uint32_t usn, sb, off;              /* the open superblock */
+    uint32_t first;                     /* the first page of it written here */
     uint32_t toc[MAX_BTOC * MAX_PAGE / 4];
     int marked, open, verbose, dry, verify;
     int carried;                        /* the open superblock is iOS's, continued (carry mode) */
-    int gc, in_gc;                      /* the GC set up (gc_setup); copying now */
+    int gc, in_gc, yield;               /* the GC set up (gc_setup); copying now; gc_busy stops it */
+    uint32_t top;                       /* the superblock of the newest page committed here */
     uint32_t nfree, last_sb, newest[4]; /* the newest data superblocks, newest first */
     uint64_t pages, sbs, failed;
 };
 
 static uint32_t yw_keep = KEEP_FREE, gc_floor = GC_FLOOR;
 
+/* what this process knows of each superblock from its own survey, programs, erases and
+ * checks.  True as long as nothing else writes the flash, so never kept past the process. */
+enum { SK_UNKNOWN, SK_USED, SK_ERASED, SK_CHECKED };    /* CHECKED: every page read erased */
+static uint8_t sbknown[8192];
+static struct {
+    uint32_t sb, off;                   /* a check under way: pages below OFF are erased */
+    unsigned ahead;                     /* superblocks checked in quiet seconds */
+    int more;                           /* yw_look_ahead has more to do */
+} yw_look = { NONE, 0, 0, 0 };
+
 /* the GC's view of each superblock (gc_setup): candidates are SB_CLOSED, with sbvalid
  * their pages the map points at */
 enum { SB_NOT = 0, SB_CLOSED = 1, SB_OPEN = 2, SB_GIVEN_UP = 3 };
 static uint8_t *sbstate;
 static uint16_t *sbvalid;
-static struct { uint64_t runs, victims, moved, failed; } gst;
+static struct { uint64_t runs, victims, moved, failed, empty; } gst;     /* EMPTY: victims with nothing to move */
 static volatile sig_atomic_t ystop;     /* serve: SIGTERM / SIGINT seen */
 
 static void yw_gc(struct yw *y);
@@ -746,13 +1004,18 @@ static int yw_init(struct yw *y, int verbose)
     memset(y, 0, sizeof(*y));
     y->verbose = verbose;
     y->verify = 1;
-    y->sb = NONE;
+    y->sb = y->top = NONE;
     y->last_sb = NSB;
     for (int k = 0; k < 4; k++)
         y->newest[k] = NONE;
     if (ctl_find(&y->C, verbose))
         return -1;
     y->marked = y->C.marked;
+    if (NSB > sizeof(sbknown))
+        return fprintf(stderr, "k48yaftl: %u superblocks: more than are kept track of\n", NSB), -1;
+    for (uint32_t s = 0; s < NSB; s++)
+        sbknown[s] = sbinfo && sbinfo[s].st == 1 ? SK_USED : SK_UNKNOWN;
+    yw_look.sb = NONE;
     /* the usn: above every first readable page's, every page of the newest data and index
      * superblocks, and the marker (W + 1); then a margin */
     uint32_t maxu = y->C.W + 1;
@@ -866,7 +1129,7 @@ static int yw_mark(struct yw *y)
     yv_allow(dst);
     aese_cbc(EK_META, row, plain, enc, G.c->page);
     marker_meta(meta, y->C.W);
-    if (yv_prog(dst, enc, meta) || verify_vpn(dst, plain, meta, DK_META, 0))
+    if (yw_prog(WR_MARKER, dst, enc, meta) || verify_vpn(dst, plain, meta, DK_META, 0))
         return -1;
     y->marked = 1;
     if (y->verbose)
@@ -874,7 +1137,68 @@ static int yw_mark(struct yw *y)
     return 0;
 }
 
-static int yw_open(struct yw *y, uint32_t want)
+/* Before a superblock is taken every page of it is read, though it is erased then anyway.
+ *
+ * What the check is for.  A superblock is free, to iOS's restore, to build_map and to
+ * yv_free_ok, by its first pages alone; what lies past them is on no map.  iOS (5.1.1)
+ * looks no further: its restore takes a superblock whose first readable page is blank as
+ * FREE and to be erased (kernel 0x80759f16-0x80759f40), and allocateNewBlock erases that
+ * one, the free one with the fewest erases, without reading it (0x807601d0-0x8076020e).
+ * In order, no writer leaves a programmed page behind blank first ones.  One found there
+ * comes from an erase cut short, or it says that the first pages were not read as they are,
+ * that the bank is mapped to another block, or that a writer of this tool's is wrong: the
+ * cases in which an erase could destroy what is still needed.  Only reading the pages
+ * tells, so all are read.
+ *
+ * When.  With yw_interleave 0 as the superblock is taken, a page at a time (yv_free_full).
+ * Else through the read pipeline, and for the next AHEAD ones in quiet seconds
+ * (yw_look_ahead).  What was found is kept in sbknown and yw_look, in RAM.  Only this
+ * process writes the flash, and a superblock it takes loses its mark before the erase;
+ * yv_free_ok reads the first pages again in any case.  One that fails is not looked at
+ * again by this process. */
+#define AHEAD           2
+#ifndef AHEAD_STEP
+#define AHEAD_STEP      128             /* pages between two looks at the sockets: about 16 ms */
+#endif
+
+/* up to N more pages of SB checked: 1 when all of SB is, 0 when not yet, -1 not erased */
+static int yw_look_on(uint32_t sb, uint32_t n)
+{
+    if (yw_look.sb != sb)
+        yw_look.sb = sb, yw_look.off = 0;
+    if (n > PPSB - yw_look.off)
+        n = PPSB - yw_look.off;
+    int ok = yv_free_part(sb, yw_look.off, n);
+    yw_look.off += n;
+    if (ok && yw_look.off < PPSB)
+        return 0;
+    yw_look.sb = NONE;
+    sbknown[sb] = ok ? SK_CHECKED : SK_USED;
+    return ok ? 1 : -1;
+}
+
+/* a quiet moment: a step of the check of the superblocks yw_open_ takes next, in its order.
+ * 1 when there is more to do */
+static int yw_look_ahead(const struct yw *y)
+{
+    uint32_t ready = 0;
+    if (!yw_interleave || y->dry || y->nfree <= yw_keep)
+        return 0;
+    for (uint32_t k = 1; k < NSB && ready < AHEAD; k++) {
+        uint32_t s = (y->last_sb + NSB - k) % NSB;
+        if (!s || sbknown[s] == SK_USED)
+            continue;
+        if (sbknown[s] != SK_UNKNOWN)
+            ready++;
+        else if (yv_free_ok(s)) {
+            yw_look.ahead += yw_look_on(s, AHEAD_STEP) == 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int yw_open_(struct yw *y, uint32_t want)
 {
     uint32_t sb = NONE;
     if (CY.on && !y->sbs && want == NONE) {     /* carry mode: iOS's open user block goes on */
@@ -885,14 +1209,19 @@ static int yw_open(struct yw *y, uint32_t want)
         y->sbs++;
         y->usn = y->base;
         y->base += 16;
-        y->off = CY.lused;
+        y->off = y->first = CY.lused;
         y->open = 1;
         y->carried = 1;
-        if (sbstate)
-            sbstate[y->sb] = SB_OPEN;
         memset(y->toc, 0xff, sizeof(y->toc));
         for (uint32_t i = 0; i < CY.lused; i++)
             y->toc[i] = CY.X.utoc[i];
+        if (sbstate) {                          /* iOS's pages in it count: the GC may take it later */
+            uint32_t v = 0;
+            for (uint32_t i = 0; i < CY.lused && !map_ctx_W; i++)
+                v += y->toc[i] != NONE && l2v_get(y->toc[i]) == y->sb * PPSB + i;
+            sbvalid[y->sb] = (uint16_t)(map_ctx_W ? CY.X.vd[y->sb] : v);
+            sbstate[y->sb] = SB_OPEN;
+        }
         return 0;
     }
     if (y->nfree <= yw_keep)
@@ -903,7 +1232,14 @@ static int yw_open(struct yw *y, uint32_t want)
     else
         for (uint32_t k = 1; k < NSB && sb == NONE; k++) {
             uint32_t s = (y->last_sb + NSB - k) % NSB;  /* downwards from the last one, round */
-            if (s && yv_free_ok(s) && yv_free_full(s))
+            if (yw_interleave && sbknown[s] == SK_USED)
+                continue;
+            wst.looked++;
+            if (!s || !yv_free_ok(s))
+                continue;
+            /* one this process erased, each bank's status and first and last page checked,
+             * needs no second look at every page either */
+            if (yw_interleave ? sbknown[s] != SK_UNKNOWN || yw_look_on(s, PPSB) == 1 : yv_free_full(s))
                 sb = s;
         }
     if (sb == NONE)
@@ -918,15 +1254,21 @@ static int yw_open(struct yw *y, uint32_t want)
     }
     if (yw_mark(y))
         return -1;
+    uint64_t t0 = now_us();
+    sbknown[sb] = SK_UNKNOWN;                   /* not whole again before a whole erase */
+    yw_look.sb = NONE;
     if (!y->dry && yv_erase(sb))
         return -1;
+    sbknown[sb] = SK_USED;
+    wst_add(WT_ERASE, t0);
+    wst.erases++;
     carry_open(sb);
     y->sb = sb;
     y->sbs++;
     y->carried = 0;
     y->usn = y->base;
     y->base += 16;
-    y->off = 0;
+    y->off = y->first = 0;
     y->open = 1;
     y->nfree--;
     if (sbstate) {
@@ -935,6 +1277,15 @@ static int yw_open(struct yw *y, uint32_t want)
     }
     memset(y->toc, 0xff, sizeof(y->toc));
     return 0;
+}
+
+static int yw_open(struct yw *y, uint32_t want)
+{
+    uint64_t t0 = now_us();
+    int r = yw_open_(y, want);
+    wst_add(WT_OPEN, t0);
+    wst.opens++;
+    return r;
 }
 
 static void yw_give_up(struct yw *y)
@@ -961,7 +1312,7 @@ static int yw_close(struct yw *y)
         for (unsigned i = 0; i < NBTOC; i++) {
             uint32_t vpn = y->sb * PPSB + NUSER + i;
             aese_cbc(EK_META, yv_row(vpn), plain + i * G.c->page, enc, G.c->page);
-            if (yv_prog(vpn, enc, meta) || verify_vpn(vpn, plain + i * G.c->page, meta, DK_META, 0)) {
+            if (yw_prog(WR_BTOC, vpn, enc, meta) || verify_vpn(vpn, plain + i * G.c->page, meta, DK_META, 0)) {
                 /* its pages stay mapped and readable; without a BTOC iOS's restore reads them
                  * one by one and copies them out */
                 fprintf(stderr, "k48yaftl: superblock %u's BTOC failed: superblock given up\n", y->sb);
@@ -976,6 +1327,55 @@ static int yw_close(struct yw *y)
         sbstate[y->sb] = SB_CLOSED;
     y->open = 0;
     return 0;
+}
+
+/* LPN's page, programmed at VPN = the open superblock's next page and read back: into the
+ * map, the counts and the TOC.  Pages are committed in the superblock's order, so what is
+ * committed is always a run of good pages from its start, as iOS's restore reads it. */
+static void yw_commit(struct yw *y, uint32_t lpn, uint32_t vpn, int gc)
+{
+    uint32_t old = l2v_get(lpn);
+    carry_put(lpn, vpn, gc);
+    l2v_set(lpn, vpn);
+    if (sbstate) {
+        sbvalid[y->sb]++;
+        if (old != NONE && sbvalid[old / PPSB])
+            sbvalid[old / PPSB]--;
+    }
+    y->pages++;
+    y->top = y->sb;
+}
+
+/* LPN holds nothing any more (NBD's trim): unmapped here and in the index carry mode keeps
+ * for iOS, its page one the GC neither moves nor keeps.  Nothing is written, as iOS's own
+ * unmap writes nothing: the page stays on the flash until its superblock is a victim, and a
+ * map restored from the flash (after a power cut, or by iOS without a carried set) brings
+ * LPN's old data back, or an older copy of it where that page is gone.  Both are its own
+ * data; a trim promises nothing more.  0, or -1: not one this command may write, or no
+ * whole map. */
+static int yw_trim(struct yw *y, uint32_t lpn)
+{
+    if (!lpn_ok(lpn))
+        return fprintf(stderr, "k48yaftl: LPN 0x%x is not one this command may trim\n", lpn), -1;
+    uint32_t old = l2v_get(lpn);
+    if (map_fault_bad)
+        return -1;
+    if (y->dry || old == NONE || !carry_trim_room(lpn / 1024))
+        return 0;
+    carry_trim(lpn);
+    l2v[lpn >> MB_SHIFT][lpn & (MB_LPNS - 1)] = NONE;
+    mapped--;
+    if (sbstate && sbvalid[old / PPSB])
+        sbvalid[old / PPSB]--;
+    wst.trimmed++;
+    return 0;
+}
+
+static void yw_next(struct yw *y, uint32_t lpn)
+{
+    y->toc[y->off++] = lpn;
+    if (y->off == NUSER)
+        yw_close(y);                            /* a failed BTOC gives the superblock up, not this page */
 }
 
 /* the next page of the open superblock for LPN: PLAIN, new data encrypted here, only into
@@ -1005,12 +1405,15 @@ static int yw_put_enc(struct yw *y, uint32_t lpn, const uint8_t *plain, const ui
     uint32_t vpn = y->sb * PPSB + y->off;
     if (!y->dry) {
         const uint8_t *e = raw;
+        wst.why = raw ? WR_GC : WR_DATA;
         if (!e) {
+            uint64_t t0 = now_us();
             aese_cbc(EK_USER, lpn, plain, enc, G.c->page);
+            wst_add(WT_ENC, t0);
             e = enc;
         }
         user_meta(meta, lpn, y->usn);
-        if (yv_prog(vpn, e, meta) ||
+        if (yw_prog(wst.why, vpn, e, meta) ||
             (y->verify && (raw ? verify_raw(vpn, raw, meta) : verify_vpn(vpn, plain, meta, DK_USER, lpn)))) {
             /* never a hole to write past: iOS's restore takes the newest open superblock only
              * up to its first bad page.  This one is given up; the next write opens another. */
@@ -1018,25 +1421,366 @@ static int yw_put_enc(struct yw *y, uint32_t lpn, const uint8_t *plain, const ui
             yw_give_up(y);
             return -1;
         }
-        uint32_t old = l2v_get(lpn);
-        carry_put(lpn, vpn, raw != NULL);
-        l2v_set(lpn, vpn);
-        if (sbstate) {
-            sbvalid[y->sb]++;
-            if (old != NONE && sbvalid[old / PPSB])
-                sbvalid[old / PPSB]--;
-        }
-        y->pages++;
+        yw_commit(y, lpn, vpn, raw != NULL);
     }
-    y->toc[y->off++] = lpn;
-    if (y->off == NUSER)
-        yw_close(y);                            /* a failed BTOC gives the superblock up, not this page */
+    yw_next(y, lpn);
     return 0;
 }
 
 static int yw_put(struct yw *y, uint32_t lpn, const uint8_t *plain)
 {
     return yw_put_enc(y, lpn, plain, NULL);
+}
+
+/* ---- two programs at once ----------------------------------------------------------------
+ * Consecutive pages of a superblock are on alternate buses.  yw_run loads the next page on
+ * one bus while the page before it still programs on the other, and reads each back once its
+ * program has ended.  Its order, which is what a power cut leaves:
+ *  - page N is begun only when every page up to N - YW_LANES is programmed, read back and
+ *    committed: at most the last YW_LANES pages begun are in doubt, and all before them are
+ *    good.  A cut may leave N erased or torn and N + 1 good; neither had been acknowledged,
+ *    no superblock had been erased for them, and iOS's restore of the newest superblock
+ *    stops at N, as after a cut in the middle of N alone;
+ *  - commits are in page order, whichever chip ends first;
+ *  - nothing else is in flight: the first page written to a superblock, the BTOC, the
+ *    marker, index pages, the context set and every erase go alone, after the last page of a
+ *    run was committed.  So a superblock's first page is good before any other is begun
+ *    (iOS and yv_free_ok tell a free superblock by it, ctx_after iOS's open block's growth),
+ *    and a BTOC never lists a page not read back;
+ *  - a page that fails gives the superblock up, as when alone.  A page begun after it is not
+ *    committed even when good: were the superblock the newest, iOS's restore would not reach
+ *    past the bad page.
+ */
+#define YW_LANES        2
+#define YW_BATCH        8               /* pages encrypted together */
+
+/* N pages of LPNS (new data, PLAIN, encrypted here; or RAW, the GC's) into the open
+ * superblock from its next page on, which it must have room for.  DONE: how many were
+ * committed.  0, or -1: the superblock given up, or (map_fault_bad) nothing more taken. */
+static int yw_run(struct yw *y, const uint32_t *lpns, const uint8_t *plain, const uint8_t *raw, uint32_t n,
+                  uint32_t *done)
+{
+    static uint8_t enc[2 * YW_BATCH * MAX_PAGE] __attribute__((aligned(16)));
+    uint32_t pg = G.c->page, base = y->sb * PPSB + y->off;
+    uint32_t begun = 0, ended = 0, nenc = 0;    /* pages of the run; ENDED <= BEGUN <= ENDED + YW_LANES */
+    uint32_t stop = n;                          /* the first page that failed: nothing from it on counts */
+    uint8_t meta[YW_LANES][12];
+    int bad = 0;
+#define RUN_PAGE(i)     (raw ? raw + (i) * pg : enc + (i) % (2 * YW_BATCH) * pg)
+    *done = 0;
+    wst.why = raw ? WR_GC : WR_DATA;
+    /* what a commit looks up may read the flash: now, with no program begun */
+    for (uint32_t i = 0; i < n; i++) {
+        l2v_get(lpns[i]);
+        if (CY.on)
+            carry_index(lpns[i] / 1024);
+    }
+    if (map_fault_bad)
+        return -1;
+    uint64_t t = now_us();
+    while (ended < begun || begun < stop) {
+        if (!raw && begun < stop && begun == nenc) {
+            /* the batch before last is all committed: its pages are not looked at again */
+            uint32_t k = n - nenc < YW_BATCH ? n - nenc : YW_BATCH;
+            enc_user_pages(lpns + nenc, plain + nenc * pg, enc + nenc % (2 * YW_BATCH) * pg, k);
+            nenc += k;
+            t = wst_add(WT_ENC, t);
+        }
+        if (begun < stop && begun - ended < YW_LANES &&
+            (begun == ended || yv_lane(base + begun) != yv_lane(base + begun - 1))) {
+            user_meta(meta[begun % YW_LANES], lpns[begun], y->usn);
+            if (yv_prog_begin(base + begun, RUN_PAGE(begun), meta[begun % YW_LANES])) {
+                bad = 1;
+                stop = begun;                   /* the pages begun before it still count */
+            } else {
+                begun++;
+                wst.begun++;
+            }
+            t = wst_add(WT_LOAD, t);
+            continue;
+        }
+        uint32_t i = ended++, vpn = base + i;
+        int r = yv_prog_end(vpn);
+        t = wst_add(WT_WAIT, t);
+        wst.pages[wst.why]++;
+#ifndef K48YAFTL_SIM
+        wst.waited += status_waited;
+#endif
+        if (i >= stop)
+            continue;                           /* begun after a page that failed */
+        /* the ciphertext compared: the same as its decryption under a key and an IV that are
+         * right, which the first page of every run shows whole */
+        if (r || (!raw && !i ? verify_vpn(vpn, plain, meta[i % YW_LANES], DK_USER, lpns[i])
+                             : verify_raw(vpn, RUN_PAGE(i), meta[i % YW_LANES]))) {
+            bad = 1;
+            stop = i;
+            t = now_us();
+            continue;
+        }
+        t = now_us();
+        yw_commit(y, lpns[i], vpn, raw != NULL);
+        ++*done;
+        if (y->off + 1 == NUSER && ended != begun)
+            abort();                            /* the BTOC goes alone */
+        yw_next(y, lpns[i]);
+        wst.why = raw ? WR_GC : WR_DATA;        /* yw_close may have written the BTOC */
+        t = now_us();
+    }
+#undef RUN_PAGE
+    if (!bad)
+        return 0;
+    fprintf(stderr, "k48yaftl: page %u of superblock %u failed: superblock given up\n", base % PPSB + stop, y->sb);
+    yw_give_up(y);
+    return -1;
+}
+
+/* ---- a program on every CE ---------------------------------------------------------------
+ * yw_lanes takes the pages of a run in windows of up to YW_WIN.  Long runs are cut at the
+ * superblock's rows: the pages of a row take about as long to program, those of the next
+ * may not, and two on one bus wait for the slower.  A window is programmed whole
+ * (yv_prog_many: up to four programs at once, two on a bus), then read back whole, both
+ * buses at once, and committed in page order.  What yw_run keeps to holds
+ * here with the window in the place of its two pages:
+ *  - no page of a window is begun before every page of the window before it is read back and
+ *    committed.  A cut leaves the pages before the window good and any of the window's
+ *    erased, torn or good: up to four of them in flight, the others finished or not begun,
+ *    and a bus may be ahead of the other.  None had been acknowledged;
+ *  - each block's pages are programmed in their order, the next only when the chip has
+ *    called the one before it good;
+ *  - the first bad page ends what counts, whatever is good after it: the superblock is
+ *    given up and the rest written again;
+ *  - what goes alone in yw_run goes alone here.
+ *
+ * When the engine encrypts (yv_engine) the page is read back decrypted and compared with
+ * the plain one.  That alone would not show a key or an IV wrong both ways, so the first
+ * ENG_PROVE pages and one in ENG_SAMPLE later are read back as stored and compared with the
+ * CPU's encryption. */
+#define YW_WIN          32
+#define FEED            8               /* pages the read pipeline is told of ahead */
+#define ENG_PROVE       256
+#define ENG_SAMPLE      64
+
+static unsigned yw_eng_pages;           /* pages the engine encrypted */
+static unsigned yw_lane_bad;            /* windows that failed otherwise than by a chip's status */
+static struct {
+    const uint32_t *lpns;
+    const uint8_t *plain;
+    uint8_t *enc;
+    unsigned n;                         /* 0: nothing to encrypt */
+} yw_ahead;
+
+static void yw_encrypt(const uint32_t *lpns, const uint8_t *plain, uint8_t *enc, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i += 8)
+        enc_user_pages(lpns + i, plain + i * G.c->page, enc + i * G.c->page, n - i < 8 ? n - i : 8);
+}
+
+/* the next window's encryption, while this one's programs end */
+static void yw_enc_ahead(void)
+{
+    if (yw_ahead.n)
+        yw_encrypt(yw_ahead.lpns, yw_ahead.plain, yw_ahead.enc, yw_ahead.n);
+    yw_ahead.n = 0;
+}
+
+/* VPN read back: 0 when it holds META and WANT, which is what the flash holds or, with LPN
+ * not NONE, the plain page */
+static int yw_back(uint32_t vpn, uint32_t lpn, const uint8_t *want, const uint8_t meta[12])
+{
+    static uint8_t buf[MAX_PAGE] __attribute__((aligned(16))), dec[MAX_PAGE] __attribute__((aligned(16)));
+    const uint8_t *got = buf;
+    uint8_t m[META_BYTES];
+    uint64_t t0 = now_us();
+    k48dma_want(lpn == NONE ? NULL : DK_USER, lpn == NONE ? 0 : lpn);
+    int st = yv_read(vpn, buf, m, NULL);
+    k48dma_want(NULL, 0);
+    if (lpn != NONE && !k48dma_take(buf, DK_USER, lpn) && st == 1) {
+        aesf_cbc(DK_USER, lpn, buf, dec, G.c->page);
+        got = dec;
+    }
+    int r = st != 1 || memcmp(m, meta, META_BYTES) || memcmp(got, want, G.c->page) ? -1 : 0;
+    if (r)
+        fprintf(stderr, "k48yaftl: vpn %u reads back with status %d%s\n", vpn, st, st == 1 ? ", other contents" : "");
+    wst_add(WT_BACK, t0);
+    return r;
+}
+
+/* as yw_run */
+static int yw_lanes(struct yw *y, const uint32_t *lpns, const uint8_t *plain, const uint8_t *raw, uint32_t n,
+                    uint32_t *done)
+{
+    static uint8_t enc[2][YW_WIN * MAX_PAGE] __attribute__((aligned(16)));
+    uint32_t pg = G.c->page, base = y->sb * PPSB + y->off, i, k;
+    uint32_t win = 4 * TB < YW_WIN ? 4 * TB : YW_WIN, nw = 0;
+    uint32_t have = 0;                          /* pages of the run encrypted by the CPU, in windows */
+    int bad = 0, eng_was = 0;
+    const int why = raw ? WR_GC : WR_DATA;
+    *done = 0;
+    for (i = 0; i < n; i++) {                   /* as in yw_run: no lookup may read the flash later */
+        l2v_get(lpns[i]);
+        if (CY.on)
+            carry_index(lpns[i] / 1024);
+    }
+    if (map_fault_bad)
+        return -1;
+    wst.why = why;
+    for (i = 0; i < n && !bad; i += k, nw++) {
+        struct ypage p[YW_WIN];
+        uint32_t as[YW_WIN];                    /* what each page is read back as */
+        const uint8_t *want[YW_WIN];
+        uint8_t *e = enc[nw % 2];
+        int eng = yv_engine(), cpu = !raw && !eng;
+        uint64_t t = now_us();
+        k = n - i <= win ? n - i : win - (base + i) % PPSB % TB;
+        eng_was = eng;
+        for (uint32_t j = 0; j < k; j++) {
+            int prove = !raw && eng && (yw_eng_pages < ENG_PROVE || yw_eng_pages % ENG_SAMPLE == 0);
+            memset(&p[j], 0, sizeof(p[j]));
+            p[j].lpn = lpns[i + j];
+            p[j].enc = raw ? raw + (i + j) * pg : eng ? NULL : e + j * pg;
+            p[j].plain = raw ? NULL : plain + (i + j) * pg;
+            user_meta(p[j].meta, lpns[i + j], y->usn);
+            want[j] = p[j].enc;
+            as[j] = NONE;
+            if (prove) {
+                enc_user_pages(lpns + i + j, p[j].plain, e + j * pg, 1);
+                want[j] = e + j * pg;
+            } else if (!raw && (eng || !(i + j))) {     /* and the first page of a run, decrypted */
+                want[j] = p[j].plain;
+                as[j] = lpns[i + j];
+            }
+            yw_eng_pages += !raw && eng;
+        }
+        if (cpu && have < i + k) {
+            yw_encrypt(lpns + i, plain + i * pg, e, k);
+            have = i + k;
+        }
+        yw_ahead.n = 0;
+        if (cpu && i + k < n) {
+            yw_ahead.lpns = lpns + i + k;
+            yw_ahead.plain = plain + (i + k) * pg;
+            yw_ahead.enc = enc[(nw + 1) % 2];
+            yw_ahead.n = n - i - k < win ? n - i - k : win;
+        }
+        uint32_t next = yw_ahead.n;
+        t = wst_add(WT_ENC, t);
+        yv_prog_many(base + i, p, k, next ? yw_enc_ahead : NULL);
+        if (next && !yw_ahead.n)
+            have = i + k + next;
+        yw_ahead.n = 0;
+        wst_add(WT_WAIT, t);
+        wst.begun += k;
+        uint32_t good = 0;
+        while (good < k && !p[good].r)
+            good++;
+        for (uint32_t j = 0; j < k; j++) {
+            uint32_t vpn = base + i + j;
+            wst.why = why;
+            wst.pages[why] += p[j].r != -ECANCELED;
+            if (j >= good || bad)
+                continue;
+            yv_feed(vpn, as + j, good - j < FEED ? good - j : FEED);
+            if (yw_back(vpn, as[j], want[j], p[j].meta)) {
+                bad = 1;
+                p[j].r = -EBADMSG;
+                continue;
+            }
+            yw_commit(y, lpns[i + j], vpn, raw != NULL);
+            ++*done;
+            if (y->off + 1 == NUSER)
+                yv_fed();                       /* the BTOC goes alone */
+            yw_next(y, lpns[i + j]);
+        }
+        wst.why = why;
+        yv_fed();
+        bad |= good < k;
+        int eio = 0, other = 0;
+        for (uint32_t j = 0; j < k; j++) {
+            eio |= p[j].r == -EIO;
+            other |= p[j].r && p[j].r != -EIO && p[j].r != -ECANCELED;
+        }
+        if (bad && (other || !eio)) {
+            /* not a page the chip itself called bad: whatever loads pages is doubted first */
+            if (eng_was)
+                yv_engine_off("a page loaded by the engine is not on the flash as it should be");
+            else if (++yw_lane_bad == 2) {
+                fprintf(stderr, "k48yaftl: programs on every CE failed twice: two at a time from here on\n");
+                yw_interleave = 1;
+            }
+        }
+    }
+    if (!bad)
+        return 0;
+    fprintf(stderr, "k48yaftl: page %u of superblock %u failed: superblock given up\n", y->off, y->sb);
+    yw_give_up(y);
+    return -1;
+}
+
+/* N pages of LPNS in order, PLAIN or RAW as yw_put_enc: runs of programs at once where
+ * they may be, single pages elsewhere.  When a page of a run fails, it and the rest are
+ * written again one at a time into the next superblock, which also puts a newer copy above
+ * the good pages the run may have left past the failed one; a failure there is the caller's,
+ * as is one of yw_put.  0 when all N are on the flash, read back. */
+static int yw_put_many(struct yw *y, const uint32_t *lpns, const uint8_t *plain, const uint8_t *raw, uint32_t n)
+{
+    uint32_t pg = G.c->page, i = 0;
+    int alone = !yw_interleave || y->dry || !y->verify;
+    while (i < n) {
+        uint32_t m = 0, k = 0;
+        if (!alone && y->open && y->off > y->first && !map_fault_bad)
+            m = n - i < NUSER - y->off ? n - i : NUSER - y->off;
+        while (k < m && (raw ? y->in_gc && lpns[i + k] < NLPN : lpn_ok(lpns[i + k])))
+            k++;
+        if (k < 2) {
+            if (yw_put_enc(y, lpns[i], raw ? NULL : plain + i * pg, raw ? raw + i * pg : NULL))
+                return -1;
+            i++;
+            continue;
+        }
+        if ((yw_interleave == 2 ? yw_lanes : yw_run)(y, lpns + i, raw ? NULL : plain + i * pg,
+                                                     raw ? raw + i * pg : NULL, k, &m))
+            alone = 1;
+        i += m;
+    }
+    return 0;
+}
+
+/* The newest superblock, left open by a crash, may hold good pages past a bad one (a cut
+ * between programs that overlap: up to YW_WIN - 1 of them, whatever the switch says now):
+ * this tool's map has them, iOS's restore has them only once a newer superblock exists.
+ * Written again before anything is served, so that both read the same from here on.  Not
+ * when iOS's context describes the flash: then no cut came after it. The map must be the
+ * flash's (build_map).  0, or -1: no superblock could be had.  Then the first write that
+ * gets through settles it, as it opens a newer superblock; until one does iOS may go back
+ * to the older copy, which stays (gc_pick) on the flash. */
+static int yw_heal(struct yw *y)
+{
+    static uint8_t raw[MAX_PAGE] __attribute__((aligned(8)));
+    uint8_t m[META_BYTES];
+    uint32_t sb = y->newest[0], off = 0, n = 0;
+    if (y->dry || y->open || sb == NONE || map_ctx_W || CY.on || yv_read(sb * PPSB + NUSER, ybuf, m, NULL) == 1)
+        return 0;
+    while (off < NUSER && yv_read(sb * PPSB + off, ybuf, m, NULL) == 1 && IS_USER(m[9]))
+        off++;
+    y->in_gc = 1;
+    for (uint32_t o = off + 1; o < NUSER && o < off + YW_WIN; o++) {
+        uint32_t vpn = sb * PPSB + o;
+        if (yv_read(vpn, raw, m, NULL) != 1 || m[9] != T_USER || m[8] || !lpn_ok(le32(m)) || l2v_get(le32(m)) != vpn)
+            continue;
+        int r = -1;
+        for (int k = 0; k < 3 && r; k++)        /* a superblock that fails: into the next */
+            r = yw_put_enc(y, le32(m), NULL, raw);
+        if (r) {
+            y->in_gc = 0;
+            return -1;
+        }
+        n++;
+    }
+    y->in_gc = 0;
+    wst.healed += n;
+    if (n)
+        printf("superblock %u: %u good page(s) past the bad page %u written again\n", sb, n, off);
+    return 0;
 }
 
 /* ---- room within a session: the GC ----------------------------------------------------
@@ -1058,10 +1802,23 @@ static int yw_put(struct yw *y, uint32_t lpn, const uint8_t *plain)
  *    than one superblock, and a victim is taken only when its copies fit what is open
  *    plus what may still be taken;
  *  - so when a data write needs a superblock and GC_FLOOR or fewer are free, the GC first
- *    gives back up to 2 victims aiming at GC_FLOOR + 2 free (a few seconds of copying at
- *    most), then as many as it takes to be above GC_FLOOR; with no victim left the write
- *    fails (EIO) rather than eat into the GC's room;
- *  - serve: `echo N > /run/ios/gc` gives back N more at the next quiet second. */
+ *    gives back up to 2 victims aiming at GC_FLOOR + 2 free, then as many as it takes to be
+ *    above GC_FLOOR.  Two at once, because the copies of both fill a superblock of their own:
+ *    old pages stay apart from new ones, and superblocks of new ones empty whole
+ *    (test/k48wa_sim.c: fewer pages moved than one at a time);
+ *  - when no victim is under 3/4, the one with the fewest pages is taken for a write that
+ *    would fail otherwise, whatever it holds: with one stale page in it the copies leave room.
+ *    The limit saves work; what may be taken is GC_FLOOR's and KEEP_FREE's affair.  Only with
+ *    no victim at all does the write fail (EIO) rather than eat into the GC's room;
+ *  - serve: the request `gc` (gc_poke) gives back N more at the next quiet second.
+ *
+ * In quiet seconds (serve --idle-gc, yw_gc_idle), once the session has written a page:
+ * every victim with no current page is erased, which costs no copy, and victims at most a
+ * quarter current are given back while fewer than GC_FLOOR + IDLE_ROOM superblocks are
+ * free, so that a burst of writes finds that many.  A fuller one is left for the write that
+ * needs it: moved early, its pages are moved more often (test/k48wa_sim.c). */
+#define IDLE_ROOM       12
+#define IDLE_FAILS      4               /* victims that failed before quiet seconds are left quiet */
 
 /* SB's BTOC, decrypted into TOC (NUSER LPNs); -1 when a BTOC page does not read as one */
 static int gc_toc(uint32_t sb, uint32_t *toc)
@@ -1181,25 +1938,35 @@ static int gc_setup(struct yw *y)
     return 0;
 }
 
-/* the candidate with the fewest current pages, under 3/4 of a superblock, whose copies fit
- * what may still be written; none with no current page before this session has a page of
- * its own on the flash (until then iOS's own open superblock may be the newest, which its
- * restore reads only up to its first hole) */
-static uint32_t gc_pick(const struct yw *y)
+/* the candidate with the fewest current pages, MOST at the most, whose copies fit
+ * what may still be written.  One with no current page only when a page of this session's is
+ * on the flash in another superblock: iOS's restore reads the newest superblock only up to
+ * its first hole, so the newest one must stay this session's, even with every page of it
+ * trimmed, or an older one with a hole would be the newest again */
+static uint32_t gc_pick(const struct yw *y, uint32_t most)
 {
     uint32_t best = NONE;
     uint64_t room = (y->open ? NUSER - y->off : 0) + (uint64_t)(y->nfree > yw_keep ? y->nfree - yw_keep : 0) * NUSER;
     for (uint32_t sb = 0; sb < NSB; sb++)
-        if (sbstate[sb] == SB_CLOSED && sbvalid[sb] < NUSER * 3 / 4 && sbvalid[sb] <= room &&
-            (sbvalid[sb] || y->pages) && (best == NONE || sbvalid[sb] < sbvalid[best]))
+        if (sbstate[sb] == SB_CLOSED && sbvalid[sb] <= most && sbvalid[sb] <= room &&
+            (sbvalid[sb] || (y->pages && sb != y->top)) && (best == NONE || sbvalid[sb] < sbvalid[best]))
             best = sb;
     return best;
 }
 
+#define GC_MOST         (NUSER * 3 / 4 - 1)     /* a victim's current pages, for a write that waits */
+#define GC_BATCH        32              /* pages read, then copied, together (interleaved) */
+
+static uint32_t idle_room = IDLE_ROOM;
+static int (*gc_busy)(void);            /* the idle GC: something else waits */
+
+/* V's current pages copied, V erased.  0; -1 not possible; 1 stopped by gc_busy (Y->yield)
+ * between two batches: the copies made count, V keeps the rest and stays a candidate */
 static int gc_one(struct yw *y, uint32_t v)
 {
     static uint32_t toc[MAX_BTOC * MAX_PAGE / 4];
-    static uint8_t raw[MAX_PAGE] __attribute__((aligned(8)));
+    static uint8_t raw[GC_BATCH * MAX_PAGE] __attribute__((aligned(8)));
+    uint32_t lpns[GC_BATCH], n = 0, batch = yw_interleave ? GC_BATCH : 1;
     uint8_t m[META_BYTES];
     uint32_t moved = 0;
     if (gc_toc(v, toc)) {
@@ -1211,15 +1978,30 @@ static int gc_one(struct yw *y, uint32_t v)
         if (lpn == NONE || l2v_get(lpn) != vpn)
             continue;
         /* copied only as this tool writes user pages: {LPN, usn, 0, 0x10} */
-        if (yv_read(vpn, raw, m, NULL) != 1 || m[9] != T_USER || m[8] || le32(m) != lpn) {
+        uint64_t t0 = now_us();
+        int st = yv_read(vpn, raw + n * G.c->page, m, NULL);
+        wst.why = WR_GC;
+        wst_add(WT_GCREAD, t0);
+        if (st != 1 || m[9] != T_USER || m[8] || le32(m) != lpn) {
             sbstate[v] = SB_NOT;
             return fprintf(stderr, "k48yaftl: GC: superblock %u page %u (LPN 0x%x) does not read back as listed: "
                            "left alone\n", v, off, lpn), -1;
         }
-        if (yw_put_enc(y, lpn, NULL, raw))
+        lpns[n++] = lpn;
+        if (n < batch)
+            continue;
+        if (yw_put_many(y, lpns, NULL, raw, n))
             return -1;                          /* the copy's place failed, not this one: again later */
-        moved++;
+        moved += n;
+        n = 0;
+        if (y->yield && gc_busy && gc_busy()) {
+            gst.moved += moved;
+            return 1;
+        }
     }
+    if (n && yw_put_many(y, lpns, NULL, raw, n))
+        return -1;
+    moved += n;
     for (uint32_t off = 0; off < NUSER; off++)
         if (toc[off] != NONE && l2v_get(toc[off]) == v * PPSB + off) {
             sbstate[v] = SB_NOT;
@@ -1230,43 +2012,117 @@ static int gc_one(struct yw *y, uint32_t v)
         sbstate[v] = SB_NOT;
         return fprintf(stderr, "k48yaftl: GC: superblock %u left alone: the map is not whole\n", v), -1;
     }
+    if (!y->pages || v == y->top)
+        return fprintf(stderr, "k48yaftl: GC: superblock %u is the newest: not now\n", v), -1;
     sbstate[v] = SB_NOT;
     sbvalid[v] = 0;
     carry_erase(v);
+    uint64_t t0 = now_us();
+    sbknown[v] = SK_UNKNOWN;
     if (yv_erase(v))
         return -1;
+    sbknown[v] = SK_ERASED;
+    wst.why = WR_GC;
+    wst_add(WT_ERASE, t0);
+    wst.erases++;
     y->nfree++;
     gst.victims++;
+    gst.empty += !moved;
     gst.moved += moved;
     if (y->verbose)
         printf("GC: superblock %u: %u current page(s) moved, then erased; %u free\n", v, moved, y->nfree);
     return 0;
 }
 
-/* up to MAX victims while fewer than UNTIL superblocks are free; nothing is erased before
- * iOS's marker */
-static void yw_gc_run(struct yw *y, uint32_t max, uint32_t until)
+/* up to MAX victims of at most MOST current pages while fewer than UNTIL superblocks are
+ * free; nothing is erased before iOS's marker */
+static void yw_gc_upto(struct yw *y, uint32_t max, uint32_t until, uint32_t most)
 {
     if (!y->gc || y->in_gc || y->dry)
         return;
     y->in_gc = 1;
     gst.runs++;
+    uint64_t t0 = now_us();
     if (yw_mark(y) == 0)
         for (uint32_t k = 0; k < max && y->nfree < until && !ystop; k++) {
-            uint32_t v = gc_pick(y);
+            uint32_t v = gc_pick(y, most);
             if (v == NONE)
                 break;
             if (gc_one(y, v))
                 gst.failed++;
         }
     y->in_gc = 0;
+    wst.gc_us += now_us() - t0;
 }
 
+static void yw_gc_run(struct yw *y, uint32_t max, uint32_t until)
+{
+    yw_gc_upto(y, max, until, GC_MOST);
+}
+
+/* for a data write that needs room: see above */
 static void yw_gc(struct yw *y)
 {
     yw_gc_run(y, 2, gc_floor + 2);
     if (!y->open && y->nfree <= gc_floor)
         yw_gc_run(y, NSB, gc_floor + 1);
+    /* below the floor only superblocks given up after a failure take it: some of it back */
+    for (uint32_t k = 0; k < 3 && (y->nfree < gc_floor || (!y->open && y->nfree <= gc_floor)) && !ystop; k++)
+        yw_gc_upto(y, 1, gc_floor + 1, NUSER - 1);
+}
+
+/* the idle GC (see above), until its aim is met or gc_busy: 1 when there may be more to do */
+static int yw_gc_idle(struct yw *y)
+{
+    int r = 0;
+    if (!y->gc || y->in_gc || y->dry || !y->pages || map_fault_bad || gst.failed >= IDLE_FAILS)
+        return 0;
+    uint64_t t0 = now_us();
+    y->in_gc = y->yield = 1;
+    for (uint32_t k = 0; k < NSB; k++) {
+        /* copies change index pages, which carry mode holds in RAM and writes at the end */
+        int copy = y->nfree < gc_floor + idle_room && (!CY.on || CY.ndirty < CY_MAXDIRTY / 2);
+        uint32_t v = gc_pick(y, copy ? NUSER / 4 : 0);
+        if (v == NONE || (r = gc_busy && gc_busy()) || yw_mark(y))
+            break;
+        int g = gc_one(y, v);
+        if (g > 0) {
+            r = 1;
+            break;
+        }
+        if (g < 0) {                            /* the next quiet second tries another */
+            gst.failed++;
+            break;
+        }
+    }
+    y->in_gc = y->yield = 0;
+    wst.idle_stops += r;
+    wst.idle_us += now_us() - t0;
+    return r;
+}
+
+/* The end of a session: the open superblock's BTOC if it is full, and in carry mode iOS's
+ * next set.  Nothing at all when the set iOS left stands (no marker after it) and nothing
+ * changed: a set after an unmarked one would lie where iOS writes its own next.  When only
+ * trims changed the index the marker goes first, as before any program: without it iOS would
+ * mount the old set over the index pages added to its open block. */
+static int yw_finish(struct yw *y)
+{
+    yw_close(y);
+    if (CY.on && y->sbs && !y->open)
+        carry_off("the session ended on a full user block");
+    if (!CY.on)
+        return -1;
+    if (!y->marked && !CY.ndirty) {
+        printf("carry mode: nothing changed: iOS's set stands\n");
+        CY.on = 0;
+        return 0;
+    }
+    if (yw_mark(y)) {
+        carry_off("no marker");
+        return -1;
+    }
+    return carry_commit(y->sbs ? y->sb : CY.lub, y->sbs ? y->off : CY.lused, y->sbs ? y->toc : CY.X.utoc, y->base);
 }
 
 /* ---- the test pattern: "iPad1-K48-YAFTL1", lpn, seed, then xorshift32 words ------------- */
@@ -1642,7 +2498,7 @@ static int cmd_pages(char **argv, int argc)
 /* before any write: the context, the usn, iOS's metadata model, the encoder on iOS's pages */
 static int write_check(struct yw *y)
 {
-    if (yw_init(y, 1) || model_check(y) ||
+    if (yw_init(y, 1) || model_check(y) || enc_user_check() ||
         enc_check(y->newest[0] * PPSB, y->C.sb * PPSB + y->C.set_off + marker_source()))
         return -1;
     return 0;
@@ -1870,6 +2726,12 @@ static int cmd_lwvm_apply(char **argv, int argc)
  * in progress finishes, the devices are disconnected, and the open superblock stays as
  * the writer leaves one, for iOS's restore to take up to its first hole.
  *
+ * --trim: a :rw device takes discards (NBD_CMD_TRIM) in whole pages: the LPNs are unmapped
+ * (yw_trim), read as zeros and cost the GC nothing more.  They are known in RAM until the
+ * session ends; carry mode then writes them into iOS's index.  Without that end, or without
+ * carry mode, the old data is back at the next start, and the next fstrim unmaps it again.
+ * --idle-gc: see the GC.
+ *
  * Nothing is read ahead of the kernel's requests: the CPU moves and decrypts every page,
  * so a page nobody asked for costs its reader as much time as it could ever save. */
 
@@ -1942,9 +2804,19 @@ static uint32_t part_lpn(const struct part *p, uint64_t off)
 /* whole pages, each into the engine: 0, or an errno */
 static int yexp_write(struct yexp *e, uint64_t off, const uint8_t *buf, uint32_t len)
 {
+    static uint32_t lpns[SERVE_BUF / 4096];
     uint32_t pg = G.c->page;
     if (off % pg || len % pg)
         return EINVAL;
+    if (yw_interleave) {
+        uint32_t n = 0;
+        while (n * pg < len && n < sizeof(lpns) / sizeof(lpns[0]) && (lpns[n] = part_lpn(e->p, off + n * pg)) != NONE)
+            n++;
+        if (yw_put_many(&YW, lpns, buf, NULL, n) || n * pg != len)
+            return EIO;
+        yst_wr += len;
+        return 0;
+    }
     for (uint32_t o = 0; o < len; o += pg) {
         uint32_t lpn = part_lpn(e->p, off + o);
         if (lpn == NONE || yw_put(&YW, lpn, buf + o))
@@ -1952,6 +2824,22 @@ static int yexp_write(struct yexp *e, uint64_t off, const uint8_t *buf, uint32_t
         yst_wr += pg;
     }
     return 0;
+}
+
+/* the whole pages of LEN bytes at OFF trimmed: 0, or an errno */
+static int yexp_trim(struct yexp *e, uint64_t off, uint32_t len)
+{
+    uint32_t pg = G.c->page;
+    uint64_t t0 = now_us(), end = (off + len) / pg * pg;
+    int err = 0;
+    for (uint64_t o = (off + pg - 1) / pg * pg; o < end && !err; o += pg) {
+        uint32_t lpn = part_lpn(e->p, o);
+        if (lpn == NONE || yw_trim(&YW, lpn))
+            err = EIO;
+    }
+    wst.trims++;
+    wst.trim_us += now_us() - t0;
+    return err;
 }
 
 static uint8_t sbuf[SERVE_BUF] __attribute__((aligned(4096)));
@@ -2013,6 +2901,7 @@ static int yexp_serve_one(struct yexp *e)
         return -1;
     case NBD_CMD_WRITE: {
         int ok = e->rw && len <= sizeof(sbuf) && inside;
+        uint64_t tr = now_us();
         for (uint32_t left = len, at = 0; left;) {     /* refused: the data swallowed */
             uint32_t n = left < sizeof(sbuf) ? left : sizeof(sbuf);
             if (read_full(e->sock, buf + (ok ? at : 0), n))
@@ -2020,19 +2909,27 @@ static int yexp_serve_one(struct yexp *e)
             left -= n;
             at += n;
         }
-        uint64_t t0 = yio.on ? now_us() : 0;
+        uint64_t t0 = now_us(), us;
         int err = !ok ? (e->rw ? EINVAL : EPERM) : yexp_write(e, from, buf, len);
         rp.error = htonl(err);
+        us = now_us() - t0;
+        wst.us[WR_DATA][WT_RECV] += t0 - tr;
+        wst.us[WR_DATA][WT_REQ] += us;
+        wst.req[len <= 4096 ? 0 : len <= 16384 ? 1 : len <= 65536 ? 2 : len <= 131072 ? 3 : len <= 524288 ? 4 : 5]++;
         if (yio.on && !err) {
-            yio.wr_us += now_us() - t0;
+            yio.wr_us += us;
             yio.wr_req++;
             yio.wr_bytes += len;
         }
         break;
     }
     case NBD_CMD_FLUSH:                         /* every write is on the flash before its reply */
+        wst.flushes++;
         if (!e->rw)
             rp.error = htonl(EPERM);
+        break;
+    case NBD_CMD_TRIM:                          /* sent only when --trim advertised it */
+        rp.error = htonl(!e->rw ? EPERM : !inside ? EINVAL : yexp_trim(e, from, len));
         break;
     default:
         rp.error = htonl(EINVAL);
@@ -2090,6 +2987,8 @@ static void bench_poke(struct yexp *e)
 #endif
 
 #ifndef K48YAFTL_SIM
+static int serve_trim, serve_idle;      /* serve's --trim and --idle-gc */
+
 static int yexp_attach(struct yexp *e, int idx)
 {
     int sv[2];
@@ -2103,7 +3002,10 @@ static int yexp_attach(struct yexp *e, int idx)
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv))
         return perror("socketpair"), -1;
     ioctl(e->nbd, NBD_CLEAR_SOCK);
-    unsigned long flags = NBD_FLAG_HAS_FLAGS | (e->rw ? NBD_FLAG_SEND_FLUSH : NBD_FLAG_READ_ONLY);
+    /* the kernel takes the discard limits from the flags when NBD_DO_IT starts the device:
+     * granularity the block size, any length */
+    unsigned long flags = NBD_FLAG_HAS_FLAGS | (e->rw ? NBD_FLAG_SEND_FLUSH : NBD_FLAG_READ_ONLY) |
+                          (e->rw && serve_trim ? NBD_FLAG_SEND_TRIM : 0);
     if (ioctl(e->nbd, NBD_SET_BLKSIZE, (unsigned long)pg) ||
         ioctl(e->nbd, NBD_SET_SIZE_BLOCKS, (unsigned long)(e->p->size / pg)) ||
         ioctl(e->nbd, NBD_SET_FLAGS, flags) || ioctl(e->nbd, NBD_SET_SOCK, sv[0]))
@@ -2143,29 +3045,118 @@ static void yexp_cap(int idx)
     }
 }
 
-/* `echo N > /run/ios/gc`: N victims given back now, however many are free.  Through a
- * descriptor of /run/ios taken at the start, which stays valid when the server outlives
- * a switch_root. */
+/* The requests `gc`, `stats`, `interleave` and `dmawrite` are files made in the working
+ * directory (/run/k48nand), as `bench`, or in /run/ios when that exists at the start:
+ * through a descriptor, which stays valid when the server outlives a switch_root. */
 static int gc_dirfd = -1;
 
+/* the request NAME, if there is one, its contents in B (MAX bytes with the final 0), and the
+ * file gone; one that cannot be removed is no request, as it would come back each second */
+static int poke_take(const char *name, char *b, size_t max)
+{
+    const int dir[2] = { AT_FDCWD, gc_dirfd };
+    for (int i = 0; i < 2; i++) {
+        int fd = i && dir[i] < 0 ? -1 : openat(dir[i], name, O_RDONLY);
+        if (fd < 0)
+            continue;
+        ssize_t r = read(fd, b, max - 1);
+        close(fd);
+        b[r > 0 ? r : 0] = 0;
+        if (!unlinkat(dir[i], name, 0))
+            return 1;
+    }
+    return 0;
+}
+
+/* `echo N > gc`: N victims given back now, however many are free */
 static void gc_poke(struct yw *y)
 {
     char b[16] = { 0 };
-    if (!y->gc || gc_dirfd < 0)
+    if (!y->gc || !poke_take("gc", b, sizeof(b)))
         return;
-    int fd = openat(gc_dirfd, "gc", O_RDONLY);
-    if (fd < 0)
-        return;
-    ssize_t r = read(fd, b, sizeof(b) - 1);
-    close(fd);
-    unlinkat(gc_dirfd, "gc", 0);
-    int n = r > 0 ? atoi(b) : 0;
+    int n = atoi(b);
     if (n <= 0 || n > 64)
         return;
     uint64_t v0 = gst.victims, m0 = gst.moved;
     yw_gc_run(y, (uint32_t)n, NSB);
     fprintf(stderr, "k48yaftl: GC asked for %d: %llu superblock(s) given back, %llu pages moved; %u free\n", n,
             (unsigned long long)(gst.victims - v0), (unsigned long long)(gst.moved - m0), y->nfree);
+}
+
+static void wst_print(void)
+{
+    fprintf(stderr, "k48yaftl: write time, us a page (interleave %d):\n", yw_interleave);
+    for (int w = 0; w < WR_N; w++) {
+        const uint64_t *u = wst.us[w];
+        uint64_t n = wst.pages[w];
+        if (n)
+            fprintf(stderr, "  %-11s %8llu pages: encrypt %llu, load %llu, program%s %llu, read back %llu\n", WR_NAME[w],
+                    (unsigned long long)n, (unsigned long long)(u[WT_ENC] / n), (unsigned long long)(u[WT_LOAD] / n),
+                    u[WT_LOAD] ? " wait" : "", (unsigned long long)(u[WT_WAIT] / n),
+                    (unsigned long long)(u[WT_BACK] / n));
+    }
+    uint64_t open = 0, erase = 0;
+    for (int w = 0; w < WR_N; w++)
+        open += wst.us[w][WT_OPEN], erase += wst.us[w][WT_ERASE];
+    fprintf(stderr, "  %u superblock(s) checked ahead in quiet seconds since the start\n", yw_look.ahead);
+    fprintf(stderr, "  %llu program(s) begun two at a time, the CPU waited for %llu\n", (unsigned long long)wst.begun,
+            (unsigned long long)wst.waited);
+    if (lst.pages)
+        fprintf(stderr, "  %llu page(s) on every CE at once, %llu by the engine: load %llu us; %llu program(s) seen to end: "
+                "%llu us, %llu to %llu\n",
+                (unsigned long long)lst.pages, (unsigned long long)lst.engine, (unsigned long long)(lst.load_us / lst.pages),
+                (unsigned long long)lst.prog_n, (unsigned long long)(lst.prog_n ? lst.prog_us / lst.prog_n : 0),
+                (unsigned long long)lst.prog_min, (unsigned long long)lst.prog_max);
+    fprintf(stderr, "  %llu superblock(s) opened in %llu ms (%llu looked at), %llu erase(s) in %llu ms\n",
+            (unsigned long long)wst.opens, (unsigned long long)(open / 1000), (unsigned long long)wst.looked,
+            (unsigned long long)wst.erases, (unsigned long long)(erase / 1000));
+    fprintf(stderr, "  GC %llu ms in all (reading %llu ms), %llu victim(s), %llu page(s) moved; %u free\n",
+            (unsigned long long)(wst.gc_us / 1000), (unsigned long long)(wst.us[WR_GC][WT_GCREAD] / 1000),
+            (unsigned long long)gst.victims, (unsigned long long)gst.moved, YW.nfree);
+    fprintf(stderr, "  %llu of the victims had nothing to move; idle GC %llu ms, stopped by a request %llu time(s)\n",
+            (unsigned long long)gst.empty, (unsigned long long)(wst.idle_us / 1000),
+            (unsigned long long)wst.idle_stops);
+    if (YW.gc) {
+        unsigned h[6] = { 0 };                  /* what the GC can choose from */
+        for (uint32_t sb = 0; sb < NSB; sb++)
+            if (sbstate[sb] == SB_CLOSED)
+                h[!sbvalid[sb] ? 0 : sbvalid[sb] >= NUSER ? 5 : 1 + sbvalid[sb] * 4 / NUSER]++;
+        fprintf(stderr, "  closed superblocks by current pages: %u with none, %u to 1/4, %u to 1/2, %u to 3/4, %u "
+                "more, %u full\n", h[0], h[1], h[2], h[3], h[4], h[5]);
+    }
+    fprintf(stderr, "  %llu trim(s): %llu page(s) unmapped in %llu ms\n", (unsigned long long)wst.trims,
+            (unsigned long long)wst.trimmed, (unsigned long long)(wst.trim_us / 1000));
+    fprintf(stderr, "  requests: %llu of 4 KiB, %llu to 16, %llu to 64, %llu to 128, %llu to 512, %llu larger; %llu "
+            "flush(es); %llu ms served, %llu ms receiving their data\n", (unsigned long long)wst.req[0],
+            (unsigned long long)wst.req[1], (unsigned long long)wst.req[2], (unsigned long long)wst.req[3],
+            (unsigned long long)wst.req[4], (unsigned long long)wst.req[5], (unsigned long long)wst.flushes,
+            (unsigned long long)(wst.us[WR_DATA][WT_REQ] / 1000), (unsigned long long)(wst.us[WR_DATA][WT_RECV] / 1000));
+}
+
+/* `touch stats`: the counters into the log, at the next quiet second.  `echo N > interleave`
+ * (0, 1 or 2) and `echo 1` or `echo 0 > dmawrite`: the switches, between requests. */
+static void stats_poke(void)
+{
+    char b[4];
+    int il = poke_take("interleave", b, sizeof(b)) && *b >= '0' && *b <= '2' ? *b - '0' : -1;
+    int dw = poke_take("dmawrite", b, sizeof(b)) && (*b == '0' || *b == '1') ? *b - '0' : -1;
+    if (il >= 0 || dw >= 0) {
+        wst_print();                            /* what was measured so far is the other mode's */
+        memset(&wst, 0, sizeof(wst));
+        memset(&lst, 0, sizeof(lst));
+        if (il >= 0) {
+            yw_interleave = il;
+            yw_lane_bad = 0;
+        }
+        if (dw >= 0) {
+            dma_tx_mode = dw;
+            yw_eng_pages = 0;                   /* proved again */
+        }
+        fprintf(stderr, "k48yaftl: interleaved programs %d, pages loaded by %s\n", yw_interleave,
+                yw_interleave == 2 && k48dma_tx_ok() ? "the DMA engine" : "the CPU");
+    }
+    if (poke_take("stats", b, sizeof(b)))
+        wst_print();
 }
 
 /* every map block of the partition's LPNs made now: no allocation on the write path */
@@ -2194,14 +3185,38 @@ static int map_prealloc(const struct part *p)
     return 0;
 }
 
+/* the idle GC stops for a request, a device gone or a signal */
+static struct pollfd *serve_pf;
+static int serve_npf;
+
+static int serve_busy(void)
+{
+    return ystop || poll(serve_pf, serve_npf, 0) != 0;
+}
+
 static int cmd_serve(char **argv, int argc)
 {
     static struct yexp ex[YEXP_MAX];
     int nex = 0, want_rw = 0, carry = 0;
-    if (argc > 0 && !strcmp(argv[0], "--carry"))
-        carry = 1, argv++, argc--;
+    write_env();
+    for (; argc > 0 && !strncmp(argv[0], "--", 2); argv++, argc--)
+        if (!strcmp(argv[0], "--carry"))
+            carry = 1;
+        else if (!strcmp(argv[0], "--interleave") || !strcmp(argv[0], "--interleave=1"))
+            yw_interleave = 1;
+        else if (!strcmp(argv[0], "--interleave=2"))
+            yw_interleave = 2;
+        else if (!strcmp(argv[0], "--dma-write"))
+            dma_tx_mode = 1;
+        else if (!strcmp(argv[0], "--trim"))
+            serve_trim = 1;
+        else if (!strcmp(argv[0], "--idle-gc"))
+            serve_idle = 1;
+        else
+            break;                              /* no such partition: refused below */
     if (argc < 1 || argc > YEXP_MAX)
-        return fprintf(stderr, "usage: k48yaftl serve [--carry] PART[:rw|:ro] ... (1 to %d)\n", YEXP_MAX), 1;
+        return fprintf(stderr, "usage: k48yaftl serve [--carry] [--interleave[=1|=2]] [--dma-write] [--trim] [--idle-gc] "
+                       "PART[:rw|:ro] ... (1 to %d)\n", YEXP_MAX), 1;
     if (yopen(0) || ((!carry || carry_map()) && build_map(1)) || lv_read())
         return 1;
     for (int i = 0; i < argc; i++) {
@@ -2256,9 +3271,11 @@ static int cmd_serve(char **argv, int argc)
         }
         if (want_rw && carry)
             carry_start(&YW.C);
+        if (want_rw && yw_heal(&YW))
+            fprintf(stderr, "k48yaftl: a page past the newest superblock's bad one could not be written again\n");
     }
     if (want_rw)
-        gc_dirfd = open("/run/ios", O_RDONLY | O_DIRECTORY);
+        gc_dirfd = open("/run/ios", O_RDONLY | O_DIRECTORY);    /* where there is one */
     /* a block device's server: its pages stay in RAM, its allocations never wait on I/O
      * (PR_SET_IO_FLUSHER, Linux 5.6) */
     if (mlockall(MCL_CURRENT | MCL_FUTURE))
@@ -2283,17 +3300,25 @@ static int cmd_serve(char **argv, int argc)
         }
     }
     struct pollfd pf[YEXP_MAX];
+    serve_pf = pf;
+    serve_npf = nex;
+    gc_busy = serve_busy;
     while (!r && !ystop) {
         for (int i = 0; i < nex; i++)
             pf[i] = (struct pollfd){ ex[i].sock, POLLIN, 0 };
-        int nr = poll(pf, nex, 1000);
+        int nr = poll(pf, nex, yw_look.more ? 0 : 1000);
         op_boundary();                          /* a held SIGTERM / SIGINT acts here */
         if (nr < 0 || ystop)
             continue;
-        if (nr == 0 && want_rw)
+        if (nr == 0 && want_rw) {
             gc_poke(&YW);
+            stats_poke();
+            if (serve_idle)
+                yw_gc_idle(&YW);
+        }
         if (nr == 0)
             bench_poke(&ex[0]);
+        yw_look.more = nr == 0 && want_rw && yw_look_ahead(&YW);        /* goes on until a request comes */
         int alive = 0;
         for (int i = 0; i < nex; i++) {
             if (pf[i].revents && ex[i].sock >= 0 && yexp_serve_one(&ex[i])) {
@@ -2313,13 +3338,8 @@ static int cmd_serve(char **argv, int argc)
     for (int i = 0; i < n_up; i++)
         if (ex[i].child > 0)
             waitpid(ex[i].child, NULL, 0);
-    if (want_rw) {
-        yw_close(&YW);
-        if (CY.on && YW.sbs && !YW.open)
-            carry_off("the session ended on a full user block");
-        if (CY.on)
-            carry_commit(YW.sbs ? YW.sb : CY.lub, YW.sbs ? YW.off : CY.lused, YW.sbs ? YW.toc : CY.X.utoc, YW.base);
-    }
+    if (want_rw)
+        yw_finish(&YW);
     fprintf(stderr, "k48yaftl: %llu MB read, %llu MB written: %llu pages in %llu superblock(s), %llu failure(s); "
             "%s\n", (unsigned long long)(yst_rd >> 20), (unsigned long long)(yst_wr >> 20),
             (unsigned long long)YW.pages, (unsigned long long)YW.sbs, (unsigned long long)YW.failed,
@@ -2329,6 +3349,8 @@ static int cmd_serve(char **argv, int argc)
                 "alone; %u free superblocks at the end\n", (unsigned long long)gst.runs,
                 (unsigned long long)gst.victims, (unsigned long long)gst.moved, (unsigned long long)gst.failed,
                 YW.nfree);
+    if (want_rw)
+        wst_print();
     /* `restart` in the working directory (the NAND tools' one, in RAM): the system shuts
      * down to power off, which on this iPad goes through iOS, and the server, locked in
      * memory, is the last process that may run once no disk answers */
@@ -2426,6 +3448,9 @@ static int cmd_selftest_y(void)
         aese_cbc(EK_USER, 0x1234, plain, enc, 4096);
         printf("USER-key encryption, tables vs byte-wise: %s\n", memcmp(ref, enc, 4096) ? "DIFFER" : "same");
         bad |= memcmp(ref, enc, 4096) != 0;
+        int par = enc_user_check();
+        printf("1 to 8 pages encrypted together vs one by one: %s\n", par ? "DIFFER" : "same");
+        bad |= par != 0;
     }
     uint8_t mm[12];
     marker_meta(mm, 0x74e57);
@@ -2469,7 +3494,8 @@ static void usage_y(void)
     fprintf(stderr, "usage: k48yaftl selftest | lwvm-check FILE [BLOCK] | ctl | inspect [SB...] |\n"
             "                pages SB [FROM [N [BYTES]]] | write-test START SEED [--dry] [--sb N] |\n"
             "                check START SEED | write-lpns START FILE [--expect OLD] [--dry] |\n"
-            "                lwvm-apply NEW OLD [--dry] | serve [--carry] PART[:rw|:ro] ...\n"
+            "                lwvm-apply NEW OLD [--dry] | serve [--carry] [--interleave[=1|=2]] [--dma-write]\n"
+            "                [--trim] [--idle-gc] PART[:rw|:ro] ...\n"
             "       serve: /dev/nbd0.. for LwVM partitions (System, Data, Linux, Nerves); :rw for Linux and Nerves only\n");
 }
 

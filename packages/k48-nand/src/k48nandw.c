@@ -354,6 +354,8 @@ static void dbg(int bus, const char *when)
 
 /* h2fmi_wait_status 0x39f4 (= k93nand.c start_page_read's status half): 70h, the
  * FMC polls the status byte until bit 6 (ready), 2 s */
+static int status_waited;       /* the last wait_status found the chip still busy */
+
 static int wait_status(int bus, uint8_t *st)
 {
     wr(bus, B_FMC, FMC_IFCTRL, rd(bus, B_FMC, FMC_IFCTRL) & ~0x100000u);
@@ -367,17 +369,20 @@ static int wait_status(int bus, uint8_t *st)
     wr(bus, B_FMC, FMC_RWCTRL, 0x50);
     wr(bus, B_FMC, FMC_INTMASK, 0x20);
     wr(bus, B_FMI, FMI_INTEN, 0x100);
-    uint64_t t0 = now_us();
+    uint64_t t0 = trace ? now_us() : 0;         /* the clock is a system call: only when it must wait */
     uint32_t p = 0, f = 0;
     while (!((p = RAW(bus, B_FMI, FMI_INTPND)) & 0x100) && !((f = RAW(bus, B_FMC, FMC_FSTATUS)) & 0x20))
-        if (now_us() - t0 > 2000000)
+        if (!t0)
+            t0 = now_us();
+        else if (now_us() - t0 > 2000000)
             break;
+    status_waited = t0 != 0;
     f = RAW(bus, B_FMC, FMC_FSTATUS);
     *st = RAW(bus, B_FMC, FMC_NSTATUS);
     int r = (p & 0x100) || (f & 0x20) ? 0 : -1;
     if (trace || r)
         printf("    . status after %.3f ms: INTPND 0x%08x FSTATUS 0x%08x%s, NAND status 0x%02x\n",
-               (now_us() - t0) / 1e3, p, f, r ? " TIMEOUT" : "", *st);
+               t0 ? (now_us() - t0) / 1e3 : 0, p, f, r ? " TIMEOUT" : "", *st);
     clear_irqs(bus);
     wr(bus, B_FMC, FMC_RWCTRL, 0);
     return r;
@@ -426,19 +431,53 @@ static void abort_program(int bus, int ce)
 
 enum { META_PRE, META_MID, META_POST };
 
-/* h2fmi_write_multi 0x48f4 for one page, the CPU in the place of CDMA channels 5
+/* a page program sent to a chip: what program_end needs to finish it */
+struct prog {
+    int bus, ce, sent;                  /* sent: the FMC sent 10h (else the bus failed there) */
+    uint32_t ifc;                       /* IFCTRL to put back */
+};
+
+/* 10h sent: the chip's status when it is done, CE off, IFCTRL back.  The block must be
+ * armed.  As program_page returns. */
+static int program_end(const struct prog *P, uint8_t *nst)
+{
+    int bus = P->bus, ce = P->ce;
+    int r = !P->sent || wait_status(bus, nst);
+    wr(bus, B_FMC, FMC_RWCTRL, 0);
+    ce_off(bus, ce);
+    wrw(bus, B_FMC, FMC_IFCTRL, P->ifc);                /* WP# back */
+    if (r) {
+        recover(bus, ce);
+        return -ETIMEDOUT;
+    }
+    if (!(*nst & 0x80))
+        return -EROFS;
+    return *nst & 1 ? -EIO : 0;
+}
+
+/* before a program or an erase on BUS: no page armed there ahead of its reader, no run of
+ * the read pipeline, no DMA transfer (nothing is written when there is none) */
+static void bus_quiet(int bus)
+{
+    settle(bus);
+    drop_ahead(bus);
+    pipe_flush(bus);
+}
+
+/* h2fmi_write_multi 0x48f4 for one page, up to 10h, the CPU in the place of CDMA channels 5
  * (data) and 6 (metadata).  data: the page bytes as they go to the FIFO (already
  * AES'd), meta: the 10 bytes as they go (already whitened).  In a dry run (armed
  * OP_DRY) WP# stays held, 10h is never preloaded or sent, and FFh ends it.
- * Returns 0, -EROFS (status bit 7 clear: still protected), -EIO (status bit 0:
- * program failed), -ETIMEDOUT (the bus; nothing programmed if before 10h). */
-static int program_page(int bus, int ce, uint32_t row, const uint8_t *data, const uint8_t *meta, uint8_t *nst,
-                        int meta_mode, int room, int verbose)
+ * Returns 0 with the chip programming (P; a dry run: finished, NST its status) or
+ * -ETIMEDOUT (the bus; nothing programmed, nothing left running). */
+static int program_begin(int bus, int ce, uint32_t row, const uint8_t *data, const uint8_t *meta, uint8_t *nst,
+                         int meta_mode, int room, int verbose, struct prog *P)
 {
     const uint32_t *d32 = (const uint32_t *)data;
     unsigned nw = G.sectors * SECTOR / 4;
     int dry = A.op == OP_DRY;
     *nst = 0;
+    bus_quiet(bus);
     if (trace)
         printf("  %s FMI%d CE%d row 0x%06x (block %u page %u), metadata %s\n", dry ? "DRY-RUN PROGRAM" : "PROGRAM",
                bus, ce, row, row / G.ppb2, row % G.ppb2,
@@ -516,26 +555,437 @@ static int program_page(int bus, int ce, uint32_t row, const uint8_t *data, cons
         return 0;
     }
     wrw(bus, B_FMC, FMC_RWCTRL, 2);                     /* 10h: the chip programs */
-    int r = wait_bits(bus, B_FMC, FMC_FSTATUS, 2, 2, 100000) || wait_status(bus, nst);
-    wr(bus, B_FMC, FMC_RWCTRL, 0);
-    ce_off(bus, ce);
-    wrw(bus, B_FMC, FMC_IFCTRL, ifc);                   /* WP# back */
-    if (r) {
-        recover(bus, ce);
-        return -ETIMEDOUT;
-    }
-    if (!(*nst & 0x80))
-        return -EROFS;
-    return *nst & 1 ? -EIO : 0;
+    P->bus = bus;
+    P->ce = ce;
+    P->ifc = ifc;
+    P->sent = !wait_bits(bus, B_FMC, FMC_FSTATUS, 2, 2, 100000);
+    return 0;
 abort:
     abort_program(bus, ce);
     return -ETIMEDOUT;
+}
+
+/* one page, begun and finished: 0, -EROFS (status bit 7 clear: still protected), -EIO
+ * (status bit 0: program failed), -ETIMEDOUT (the bus; nothing programmed if before 10h) */
+static int program_page(int bus, int ce, uint32_t row, const uint8_t *data, const uint8_t *meta, uint8_t *nst,
+                        int meta_mode, int room, int verbose)
+{
+    struct prog P;
+    int dry = A.op == OP_DRY;
+    if (program_begin(bus, ce, row, data, meta, nst, meta_mode, room, verbose, &P))
+        return -ETIMEDOUT;
+    return dry ? 0 : program_end(&P, nst);
+}
+
+/* ---- a program on each bus at once ------------------------------------------------------
+ * Each bus has its own controller (FMI, FMC, ECC), clock gate and chips, and each sees
+ * exactly program_page's register sequence: between its 10h and its status poll the CPU
+ * works on the other bus.  One program per bus, never two on one: a second would need the
+ * bus while its CE is still selected.  One block is armed at a time all the same: for the
+ * loading of a page, and again for the end of its program. */
+
+static struct run {
+    int on;                             /* 1: the chip programs; 2: it ended, R and NST its result */
+    int vce, r;
+    uint32_t blk;
+    uint8_t nst;
+    struct prog P;
+} RUN[NBUS];
+
+/* the program running on BUS waited for, its result kept for prog_end */
+static void prog_settle(int bus)
+{
+    struct run *R = &RUN[bus];
+    if (R->on != 1)
+        return;
+    R->on = 2;                          /* what program_end calls finds the bus free */
+    bus_running &= ~(1u << bus);
+    __typeof__(A) keep = A;
+    arm(OP_PROGRAM, R->vce, R->blk);
+    R->r = program_end(&R->P, &R->nst);
+    A = keep;
+}
+
+/* a page loaded and its program begun: 0, or -ETIMEDOUT with nothing programmed.  DATA is
+ * not used after it returns. */
+static int prog_begin(int vce, uint32_t blk, uint32_t row, const uint8_t *data, const uint8_t *meta)
+{
+    int bus = vce_bus[vce];
+    struct run *R = &RUN[bus];
+    if (R->on) {
+        fprintf(stderr, "k48nandw: REFUSING a second program on FMI%d\n", bus);
+        exit(3);
+    }
+    bus_settle = prog_settle;
+    arm(OP_PROGRAM, vce, blk);
+    int r = program_begin(bus, vce_ce[vce], row, data, meta, &R->nst, META_PRE, 1, 0, &R->P);
+    disarm();
+    if (r)
+        return r;
+    R->vce = vce;
+    R->blk = blk;
+    R->on = 1;
+    bus_running |= 1u << bus;
+    return 0;
+}
+
+/* the result of the program begun on BUS, as program_page returns it; the bus is free */
+static int prog_end(int bus, uint8_t *nst)
+{
+    struct run *R = &RUN[bus];
+    if (!R->on) {
+        fprintf(stderr, "k48nandw: no program was begun on FMI%d\n", bus);
+        exit(3);
+    }
+    prog_settle(bus);
+    R->on = 0;
+    *nst = R->nst;
+    return R->r;
+}
+
+/* ---- a program on every CE: iOS's h2fmi_write_multi -------------------------------------
+ * (IOP firmware 0x6c94, its state machine 0x5e78-0x6210)
+ *
+ * prog_many programs up to LANE_PAGES pages, each bus its own in their order:
+ *  - once per bus: block reset, WP# released (IFCTRL bit 21, 0x6d18), the page format;
+ *  - per page: its CE selected; when that CE still programs, 70h polled on it first (0x6348);
+ *    80h ADDR, FMI_CTRL 5, the page, 10h (0x6424, 0x5d80, 0x65c4), then at once the bus's
+ *    next page, on another CE: no wait, no reset, the CE that programs merely deselected;
+ *  - at the end 70h on every CE that programs, then WP# back.
+ * Between a bus's first 10h and its last status nothing resets the controller or protects
+ * the chips: either would end the other CE's program.  A bus that fails is therefore left
+ * alone for LANE_QUIET us, longer than any program, before its reset.
+ * Reads never mix with this: prog_many returns with every chip idle.
+ *
+ * The page goes to the FIFO by the CPU as in program_begin, or by the DMA engine
+ * (k48dma_tx_start), both buses then moving at once; the bus's next page is put into the
+ * engine's memory meanwhile. */
+#define LANE_PAGES      32
+#define LANE_QUIET      10000           /* us; a program of this chip takes 0.3 to 3 ms */
+
+struct wpage {
+    int vce;
+    uint32_t blk, row;
+    const uint8_t *data;                /* as the flash holds it; the plain page when K has a key */
+    struct dma_key k;                   /* the engine encrypts with it: only by DMA */
+    uint8_t meta[META_BYTES];           /* whitened */
+    int r;                              /* 0, or as program_page's; -ECANCELED: not begun */
+    uint8_t nst;
+    uint64_t t0;                        /* its 10h */
+};
+
+enum { LANE_IDLE, LANE_LOAD, LANE_POLL, LANE_DONE };
+static struct lane_bus {
+    struct wpage *q[LANE_PAGES], *cur;  /* cur: the page being loaded, or whose CE is polled */
+    struct wpage *on[NCE_BUS];          /* the program running on each CE */
+    int n, next, st;
+    int filled;                         /* pages of q the engine's memory has or had */
+    uint32_t ifc;                       /* IFCTRL to put back */
+    uint64_t t0;                        /* the wait for cur; 0: not waited yet */
+} LB[NBUS];
+static int lanes_stop;                  /* a page failed: no other is begun, on either bus */
+static struct {
+    uint64_t pages, engine, load_us, prog_n, prog_us, prog_min, prog_max;
+} lst;                                  /* prog_*: the programs the CPU saw end */
+
+static void lane_arm(const struct wpage *w)
+{
+    arm(OP_PROGRAM, w->vce, w->blk);
+}
+
+/* the bus failed: every page of it not yet known good counts as failed */
+static void lane_fail(int bus, int ce)
+{
+    struct lane_bus *L = &LB[bus];
+    uint8_t st;
+    fprintf(stderr, "k48nandw: FMI%d CE%d: %s failed\n", bus, ce, L->st == LANE_LOAD ? "a page load" : "a status poll");
+    lanes_stop = 1;
+    k48dma_cancel(bus);
+    delay_us(LANE_QUIET);
+    if (L->st == LANE_LOAD)
+        fmi_reset(bus);                 /* the transfer ends before its CE goes off */
+    recover(bus, ce);                   /* WP# held again */
+    bus_running &= ~(1u << bus);
+    if (L->st == LANE_LOAD) {           /* no 10h went out: FFh drops the page register */
+        nand_reset(bus, ce);
+        status_read(bus, ce, &st);
+        L->cur->r = -ETIMEDOUT;
+    }
+    for (int c = 0; c < NCE_BUS; c++)
+        if (L->on[c]) {
+            status_read(bus, c, &st);
+            L->on[c]->r = -ETIMEDOUT;
+            L->on[c] = NULL;
+        }
+    disarm();
+    L->cur = NULL;
+    L->st = LANE_DONE;
+}
+
+/* 70h on CE, the FMC polling for ready (wait_status's first half) */
+static int lane_poll_start(int bus, int ce)
+{
+    struct lane_bus *L = &LB[bus];
+    L->cur = L->on[ce];
+    L->st = LANE_POLL;
+    L->t0 = 0;
+    ce_on(bus, ce);
+    wr(bus, B_FMC, FMC_IFCTRL, rd(bus, B_FMC, FMC_IFCTRL) & ~0x100000u);
+    wr(bus, B_FMC, FMC_RBBCFG, 0x40 | 0x40 << 8);
+    nand_cmd(bus, 0x70);
+    wr(bus, B_FMC, FMC_RWCTRL, 1);
+    if (wait_bits(bus, B_FMC, FMC_FSTATUS, 1, 1, 100000))
+        return -1;
+    clear_irqs(bus);
+    wr(bus, B_FMI, FMI_INTPND, 0x100);  /* no FMC event left from the poll before */
+    wr(bus, B_FMC, FMC_DNUM, 0);
+    wr(bus, B_FMC, FMC_RWCTRL, 0x50);
+    wr(bus, B_FMC, FMC_INTMASK, 0x20);
+    wr(bus, B_FMI, FMI_INTEN, 0x100);
+    return 0;
+}
+
+/* program_begin from the metadata to the end of the data; the CPU does it all by PIO */
+static int lane_load(int bus, struct wpage *w)
+{
+    struct lane_bus *L = &LB[bus];
+    const uint32_t *d32 = (const uint32_t *)w->data;
+    unsigned nw = G.sectors * SECTOR / 4;
+    int ce = vce_ce[w->vce], at = L->next - 1;      /* w is q[at] */
+    int engine = L->filled > at || !k48dma_tx_fill(bus, at & 1, &w->k, w->data, w->meta);
+    int lost = engine && k48dma_tx_start(bus, at & 1, &w->k);
+    L->cur = w;
+    if (lost || (!engine && w->k.dk)) {
+        /* not begun: the engine may have left part of the page in the FIFO, or the CPU has only
+         * the plain one */
+        lanes_stop = 1;
+        L->cur = NULL;
+        return 0;
+    }
+    L->st = LANE_LOAD;
+    L->t0 = 0;
+    lane_arm(w);
+    wrw(bus, B_FMI, FMI_INTEN, 2);
+    if (!engine) {
+        wrw(bus, B_FMI, FMI_CTRL, 4);
+        fifo_put_meta(bus, w->meta);
+    }
+    ce_on(bus, ce);
+    set_row_w(bus, w->row);
+    wrw(bus, B_FMC, FMC_CMD, 0x0080);
+    wrw(bus, B_FMC, FMC_RWCTRL, 9);
+    if (wait_bits(bus, B_FMC, FMC_FSTATUS, 9, 9, 100000))
+        return -1;
+    wrw(bus, B_FMI, FMI_INTEN, 2);
+    w->t0 = now_us();                   /* the load's start, until 10h */
+    wrw(bus, B_FMI, FMI_CTRL, 5);
+    wrw(bus, B_FMC, FMC_CMD, 0x1000);
+    for (unsigned i = 0; i < nw && !engine; i += 8) {
+        if (wait_room(bus))
+            return -1;
+        fifo_put_words(bus, d32 + i, 8);
+    }
+    disarm();
+    lst.engine += engine;
+    if (engine && L->next < L->n) {
+        w = L->q[L->next];
+        if (!k48dma_tx_fill(bus, L->next & 1, &w->k, w->data, w->meta))
+            L->filled = L->next + 1;
+    }
+    return 0;
+}
+
+/* the page is in the chip's register: 10h */
+static int lane_send(int bus)
+{
+    struct lane_bus *L = &LB[bus];
+    struct wpage *w = L->cur;
+    int ce = vce_ce[w->vce];
+    if (L->on[ce])
+        die("internal: a second program on one CE");
+    lane_arm(w);
+    wr(bus, B_FMI, FMI_INTPND, 2);
+    clear_irqs(bus);
+    const char *why = addr_check(bus, 4);
+    if (why)
+        refuse(bus, B_FMC, FMC_RWCTRL, 2, why);
+    wrw(bus, B_FMC, FMC_RWCTRL, 2);
+    disarm();
+    /* sent or not: from here on the chip may program, and is waited for */
+    L->on[ce] = w;
+    bus_running |= 1u << bus;
+    uint64_t t = now_us();
+    lst.load_us += t - w->t0;
+    lst.pages++;
+    w->t0 = t;
+    w->r = -ETIMEDOUT;
+    return wait_bits(bus, B_FMC, FMC_FSTATUS, 2, 2, 100000);
+}
+
+/* what BUS does next: its next page, or 70h on the CE in the way of it; after the last
+ * page 70h on each CE that programs; then WP# back */
+static void lane_next(int bus)
+{
+    struct lane_bus *L = &LB[bus];
+    int ce = 0;
+    if (!lanes_stop && L->next < L->n) {
+        ce = vce_ce[L->q[L->next]->vce];
+        if (!L->on[ce]) {
+            if (lane_load(bus, L->q[L->next++]))
+                lane_fail(bus, ce);
+            else if (!L->cur)
+                lane_next(bus);
+            return;
+        }
+    } else {
+        struct wpage *old = NULL;       /* the program begun first */
+        for (int c = 0; c < NCE_BUS; c++)
+            if (L->on[c] && (!old || L->on[c]->t0 < old->t0))
+                old = L->on[c], ce = c;
+        if (!old) {
+            wr(bus, B_FMC, FMC_RWCTRL, 0);
+            wr(bus, B_FMC, FMC_CECTRL, 0);
+            lane_arm(L->q[0]);
+            wrw(bus, B_FMC, FMC_IFCTRL, L->ifc);        /* WP# back */
+            disarm();
+            bus_running &= ~(1u << bus);
+            L->st = LANE_DONE;
+            return;
+        }
+    }
+    if (lane_poll_start(bus, ce))
+        lane_fail(bus, ce);
+}
+
+/* BUS taken as far as it goes without waiting: 1 when it moved, 0 when it waits */
+static int lane_step(int bus)
+{
+    struct lane_bus *L = &LB[bus];
+    int ce, r;
+    if (L->st == LANE_DONE)
+        return 0;
+    if (L->st == LANE_IDLE) {
+        lane_next(bus);
+        return 1;
+    }
+    ce = vce_ce[L->cur->vce];
+    if (L->st == LANE_LOAD) {
+        r = k48dma_poll(bus);           /* -1: the CPU has loaded the page itself */
+        if (r < 0)
+            r = !!(RAW(bus, B_FMI, FMI_INTPND) & 2);
+        else if (r && k48dma_tx_end(bus))
+            r = -1;
+    } else
+        r = RAW(bus, B_FMI, FMI_INTPND) & 0x100 || RAW(bus, B_FMC, FMC_FSTATUS) & 0x20;
+    if (!r) {
+        if (!L->t0) {
+            L->t0 = now_us();
+            return 0;
+        }
+        if (now_us() - L->t0 <= (L->st == LANE_LOAD ? 100000 : 2000000))
+            return 0;
+        r = -1;
+    }
+    if (r < 0) {
+        lane_fail(bus, ce);
+        return 1;
+    }
+    if (L->st == LANE_LOAD) {
+        if (lane_send(bus)) {
+            L->st = LANE_POLL;
+            lane_fail(bus, ce);
+            return 1;
+        }
+    } else {
+        struct wpage *w = L->cur;
+        w->nst = RAW(bus, B_FMC, FMC_NSTATUS);
+        clear_irqs(bus);
+        wr(bus, B_FMC, FMC_RWCTRL, 0);
+        w->r = !(w->nst & 0x80) ? -EROFS : w->nst & 1 ? -EIO : 0;
+        lanes_stop |= w->r != 0;
+        L->on[ce] = NULL;
+        if (L->t0) {
+            uint64_t us = now_us() - w->t0;
+            lst.prog_n++;
+            lst.prog_us += us;
+            lst.prog_min = !lst.prog_min || us < lst.prog_min ? us : lst.prog_min;
+            lst.prog_max = us > lst.prog_max ? us : lst.prog_max;
+        }
+    }
+    L->cur = NULL;
+    lane_next(bus);
+    return 1;
+}
+
+/* W[0..N-1] programmed as above; every W[i].r is its result.  Pages of one block are in
+ * their order, each begun only when the chip has called the one before it good (they are on
+ * one CE).  IDLE, when given, is called once while the chips program and nothing is left
+ * to load.  After a page failed no other is begun; those begun are waited for. */
+static void prog_many(struct wpage *w, unsigned n, void (*idle)(void))
+{
+    int held = op_held;
+    if (n > LANE_PAGES) {
+        fprintf(stderr, "k48nandw: REFUSING %u pages at once\n", n);
+        exit(3);
+    }
+    for (int b = 0; b < NBUS; b++) {
+        if (RUN[b].on) {
+            fprintf(stderr, "k48nandw: REFUSING programs on FMI%d: one was begun there\n", b);
+            exit(3);
+        }
+        memset(&LB[b], 0, sizeof(LB[b]));
+        LB[b].st = LANE_DONE;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        struct lane_bus *L = &LB[vce_bus[w[i].vce]];
+        w[i].r = -ECANCELED;
+        w[i].nst = 0;
+        for (unsigned k = 0; k < i; k++)
+            if (w[k].vce == w[i].vce && w[k].blk == w[i].blk && w[k].row >= w[i].row) {
+                fprintf(stderr, "k48nandw: REFUSING pages of a block out of their order\n");
+                exit(3);
+            }
+        L->q[L->n++] = &w[i];
+    }
+    lanes_stop = 0;
+    op_held = 1;                        /* no signal acts before the last status */
+    for (int bus = 0; bus < NBUS; bus++) {
+        struct lane_bus *L = &LB[bus];
+        if (!L->n)
+            continue;
+        bus_quiet(bus);
+        lane_arm(L->q[0]);
+        fmi_reset(bus);
+        L->ifc = rd(bus, B_FMC, FMC_IFCTRL);
+        wr(bus, B_FMI, FMI_INTPND, 0xffffffff);
+        wrw(bus, B_FMC, FMC_IFCTRL, L->ifc | 0x200000);
+        wrw(bus, B_FMI, FMI_CFG, G.cfg);
+        wrw(bus, B_FMI, FMI_DATSIZ, G.datsiz);
+        wrw(bus, B_ECC, ECC_CFG, ecc_cfg_a4(G.ecc_bits + 1));
+        wrw(bus, B_ECC, ECC_PND, 0x1a8);
+        disarm();
+        L->st = LANE_IDLE;
+    }
+    while (LB[0].st != LANE_DONE || LB[1].st != LANE_DONE) {
+        int moved = 0, left = 0;
+        for (int b = 0; b < NBUS; b++) {
+            moved |= lane_step(b);
+            left |= LB[b].st == LANE_LOAD || (LB[b].next < LB[b].n && !lanes_stop);
+        }
+        if (!moved && !left && idle) {
+            idle();
+            idle = NULL;
+            LB[0].t0 = LB[1].t0 = 0;    /* an end during it was not seen: not counted */
+        }
+    }
+    op_held = held;
 }
 
 /* h2fmi_erase_blocks 0x36c4 for one block */
 static int erase_block(int bus, int ce, uint32_t blk, uint8_t *nst)
 {
     *nst = 0;
+    bus_quiet(bus);
     if (trace)
         printf("  ERASE FMI%d CE%d block %u (row 0x%06x)\n", bus, ce, blk, row_of(&G, blk, 0));
     fmi_reset(bus);

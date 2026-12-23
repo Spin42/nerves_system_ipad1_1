@@ -130,6 +130,18 @@ static int carry_start(const struct ctl *C)
         return carry_skip("the set's open blocks are not as known");
     if (!carry_tail_erased(CY.lub, CY.lused))  /* the first write goes there; the index block */
         return carry_skip("the open user block's tail is not erased");  /* and the slot: at the commit */
+    /* a restore ranks superblocks by their first page's usn: were another newer than the open
+     * one, what is written there would lose to older copies after a power cut */
+    for (uint32_t b = 0; b < NSB; b++)
+        if (!is_ctrl(b) && b != CY.lub && sbinfo[b].st == 1 && IS_USER(sbinfo[b].type) && sbinfo[b].usn != NONE &&
+            sbinfo[CY.lub].st == 1 && sbinfo[b].usn > sbinfo[CY.lub].usn) {
+            if (yw_interleave)
+                return carry_skip("the open user block is not the newest user superblock");
+            fprintf(stderr, "k48yaftl: WARNING: superblock %u (usn %08x) is newer than iOS's open one %u (%08x): "
+                    "a power cut in this session could bring older copies back\n", b, sbinfo[b].usn, CY.lub,
+                    sbinfo[CY.lub].usn);
+            break;
+        }
     CY.next = C->set_off + CTXN + 1;
     if (CY.next + CTXN + 1 > PPSB || C->next > CY.next)
         return carry_skip("no slot for the next set in the control superblock");
@@ -203,6 +215,36 @@ static void carry_put(uint32_t lpn, uint32_t vpn, int gc)
     CY.X.vd[vpn / PPSB]++;
     e[lpn % 1024] = vpn;
     CY.moved++;
+}
+
+/* room to unmap an LPN of index page K: a trim may not take the last half of the index pages
+ * held in RAM from the writes, whose lack of them ends carry mode */
+static int carry_trim_room(uint32_t k)
+{
+    return !CY.on || k >= CX_TOCN || CY.slot[k] || CY.ndirty < CY_MAXDIRTY / 2;
+}
+
+/* LPN trimmed: unmapped in iOS's index and its page no longer counted, as YAFTL's own unmap
+ * does both (iOS 5.1.1 kernel 0x80760c7c: the index entry FFFFFFFF, validPagesDNo of the old
+ * page's block one less, nothing written to the flash) */
+static void carry_trim(uint32_t lpn)
+{
+    if (!CY.on)
+        return;
+    uint32_t *e = lpn < CY.total ? carry_index(lpn / 1024) : NULL;
+    if (!e) {
+        carry_off("a trim outside iOS's index");
+        return;
+    }
+    uint32_t old = e[lpn % 1024];
+    if (old == NONE)
+        return;
+    if (old / PPSB >= NSB || !CY.X.vd[old / PPSB]) {
+        carry_off("a valid-page count would go below zero");
+        return;
+    }
+    CY.X.vd[old / PPSB]--;
+    e[lpn % 1024] = NONE;
 }
 
 /* SB taken as the open user block, erased: the previous one is closed (DATA) */
@@ -315,7 +357,7 @@ static int carry_index_roll(uint32_t lib, uint32_t nb)
     for (unsigned i = 0; i < NBTOC; i++) {
         uint32_t vpn = lib * PPSB + NUSER + i;
         aese_cbc(EK_META, yv_row(vpn), plain + i * G.c->page, enc, G.c->page);
-        if (yv_prog(vpn, enc, meta) || verify_vpn(vpn, plain + i * G.c->page, meta, DK_META, 0))
+        if (yw_prog(WR_INDEX, vpn, enc, meta) || verify_vpn(vpn, plain + i * G.c->page, meta, DK_META, 0))
             return -1;
     }
     X->st[lib] = CXS_INDEX;
@@ -372,7 +414,7 @@ static int carry_commit(uint32_t cur, uint32_t used, const uint32_t *toc, uint32
             cx_put32(plain + 4 * j, CY.dirty[i][j]);
         aese_cbc(EK_META, yv_row(vpn), plain, enc, G.c->page);
         put_meta(meta, k, usn, 0, T_INDEX);
-        if (yv_prog(vpn, enc, meta) || verify_vpn(vpn, plain, meta, DK_META, 0)) {
+        if (yw_prog(WR_INDEX, vpn, enc, meta) || verify_vpn(vpn, plain, meta, DK_META, 0)) {
             carry_off("an index page failed");
             return -1;
         }
@@ -410,7 +452,7 @@ static int carry_commit(uint32_t cur, uint32_t used, const uint32_t *toc, uint32
     for (unsigned p = 0; p < CX_PAGES; p++) {           /* page 15, the counts, last */
         uint32_t vpn = X->sb * PPSB + CY.next + p;
         aese_cbc(EK_META, yv_row(vpn), pg[p], enc, G.c->page);
-        if (yv_prog(vpn, enc, meta) || verify_vpn(vpn, pg[p], meta, DK_META, 0)) {
+        if (yw_prog(WR_SET, vpn, enc, meta) || verify_vpn(vpn, pg[p], meta, DK_META, 0)) {
             carry_off("a page of the set failed: its slot stays incomplete");
             return -1;
         }
