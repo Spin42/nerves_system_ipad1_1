@@ -79,14 +79,17 @@ wait_for() { # path, tenths of a second
 # script: switch_root leaves it running (its pages are locked in memory), in
 # a session of its own, out of the OOM killer's reach. Its working
 # directory is the NAND tools' directory, through which the root
-# filesystem's pre-run script finds that directory again.
+# filesystem's pre-run script finds that directory again; its pid is in
+# serve.pid there, for the shutdown (ipad1-run). --carry: it keeps iOS's
+# FTL context current, so that iOS's next mount is a quick one.
 start_flash_server() {
     (
         echo -1000 > /proc/self/oom_score_adj
         cd "$nand_dir" || exit 1
-        exec setsid k48yaftl serve Nerves:rw
+        exec setsid k48yaftl serve --carry Nerves:rw
     ) < /dev/null > "$nand_dir/serve.log" 2>&1 &
     server=$!
+    echo "$server" > "$nand_dir/serve.pid"
 }
 
 # Until the server has attached the disk: its size is set then. 0 when it

@@ -88,7 +88,7 @@ run slot-a a good rw ok
 expect slot-a 'switch_root -c /dev/console /mnt /sbin/init'
 mounted slot-a 'ip link set usb0 up'
 mounted slot-a 'k48nand id'
-mounted slot-a 'k48yaftl serve Nerves:rw in /run/k48nand'
+mounted slot-a 'k48yaftl serve --carry Nerves:rw in /run/k48nand'
 mounted slot-a 'squashfs -o ro /dev/nbd0p1 /mnt'
 mounted slot-a 'tmpfs .* /mnt/lib/firmware/brcm'
 mounted slot-a 'mount -o move /run /mnt/run'
