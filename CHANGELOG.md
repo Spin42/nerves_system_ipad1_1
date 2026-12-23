@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+* On a computer's USB port the battery no longer drains: the screen starts at
+  half its range and the charger takes 500 mA (`ipad1-power`)
+
 ## v0.1.0
 
 First release. Experimental: read the warning in the README.

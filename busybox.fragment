@@ -12,3 +12,6 @@ CONFIG_ASH_TEST=y
 CONFIG_ASH_ECHO=y
 CONFIG_ASH_PRINTF=y
 CONFIG_BLOCKDEV=y
+# ipad1-power reads and sets the battery charger.
+CONFIG_I2CGET=y
+CONFIG_I2CSET=y

@@ -1,0 +1,41 @@
+#!/bin/sh
+# Keeps the battery from draining on a computer's USB port. Started in the
+# background by ipad1-pre-run.
+#
+# The backlight at full brightness draws more than such a port gives: it goes
+# to half its range. An application may set another level later.
+#
+# iBEC leaves the charger's USB input at 100 mA on a computer port, and high on
+# a wall charger. USB allows 500 mA once a host has configured the gadget,
+# which asks for that much. Then, and only when the charger (LTC4099, I2C bus
+# 0, address 0x09) reports USB power without a fault while the battery
+# discharges within sane limits, its register 0 gets what iBEC writes for a
+# 500 mA budget: 0x22 (ILIM[7:5] 500 mA, ICHARGE[4:2] 000, COVERX[1:0] 200 mA).
+# Nothing else is written, and the register is never read back.
+#
+# Status byte: bit 7 USB power, bit 5 bad cell, bits 3-2 temperature fault.
+battery=/sys/class/power_supply/battery
+log() { echo "ipad1-power: $*" > /dev/kmsg; }
+
+for level in /sys/class/backlight/*/brightness; do
+    [ -w "$level" ] && echo 1024 > "$level"
+done
+
+# The host configures the gadget, and the gauge settles, within this time.
+sleep 15
+[ "$(cat /sys/class/udc/*/state 2>/dev/null)" = configured ] || { log "no USB host: charger unchanged"; exit 0; }
+status=$(i2cget -y 0 0x09 0x00 b 2>/dev/null)
+current=$(cat $battery/current_now) voltage=$(cat $battery/voltage_now) temperature=$(cat $battery/temp)
+readings="charger $status, $((current / 1000)) mA, $((voltage / 1000)) mV, $((temperature / 10)) C"
+case "$status" in
+0x[0-9a-f][0-9a-f]) ;;
+*) log "the charger does not answer: unchanged"; exit 0 ;;
+esac
+if [ $((status & 0x80)) -eq 0 ] || [ "$current" -ge 0 ]; then
+    log "$readings: no need, unchanged"
+elif [ $((status & 0x2c)) -ne 0 ] || [ "$temperature" -lt 50 ] || [ "$temperature" -gt 400 ] ||
+    [ "$voltage" -lt 3300000 ] || [ "$voltage" -gt 4250000 ]; then
+    log "$readings: out of range, unchanged"
+elif i2cset -y 0 0x09 0x00 0x22; then
+    log "$readings: USB input set to 500 mA"
+fi

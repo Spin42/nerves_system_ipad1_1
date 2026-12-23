@@ -27,3 +27,6 @@ done
         sleep 1
     done
 ) &
+
+# The screen and the charger, for a computer's USB port.
+/usr/sbin/ipad1-power &
