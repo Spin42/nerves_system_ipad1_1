@@ -72,7 +72,7 @@
 		/* frames: the display reads them from contiguous memory */
 		linux,cma {
 			compatible = "shared-dma-pool";
-			size = <0x01800000>;
+			size = <0x02800000>;
 			alignment = <0x00400000>;
 			reusable;
 			linux,cma-default;
