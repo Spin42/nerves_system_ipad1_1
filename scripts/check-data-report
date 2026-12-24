@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Decide whether iOS's Data filesystem may be shrunk.
+
+    check-data-report FILE
+
+FILE holds "status N", then what "fsck_hfs -d -n -l" printed. Exit status 0
+if the volume is clean, or if its only fault is the one the iOS 5.1.1
+jailbreak leaves at every start: a hard link to launchd's socket, removed
+without its link count. Everything the resize relies on (volume header,
+bitmap, extents and attributes) must be clean, and any line not known here is
+a refusal.
+"""
+import re
+import sys
+
+PHASES = ["extents overflow file", "catalog file", "multi-linked files", "catalog hierarchy",
+          "extended attributes file", "volume bitmap", "volume information"]
+KNOWN = [
+    r"/dev/rdisk0s1s2: fsck_hfs run at .*",
+    r"\tUsing cacheBlockSize=.*",
+    r"\*\* /dev/rdisk0s1s2 \(NO WRITE\)",
+    r"   Executing fsck_hfs \(version .*\)\.",
+    r"\*\* Performing live verification\.",
+    r"\*\* Checking Journaled HFS Plus volume\.",
+    r"\*\* Detected a case-sensitive volume\.",
+    r"   The volume name is .*",
+]
+LINKS = [
+    r"   Incorrect number of file hard links",
+    r"\tError getting link=\d+ for inode=\d+",
+    r"\tfilelink prime buckets do not match",
+]
+STATUS = [
+    r"   Verify Status: VIStat = 0x0000, ABTStat = 0x0000 EBTStat = 0x0000",
+    r" +CBTStat = 0x0000 CatStat = 0x0000000[02]",
+]
+
+
+def check(text):
+    """None if Data may be shrunk with nothing to say, a note if it may, else ValueError."""
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    if not lines or not re.fullmatch(r"status \d+", lines[0]):
+        raise ValueError("the check did not run")
+    status, body = int(lines[0].split()[1]), lines[1:]
+    end = next((i for i, line in enumerate(body) if line.startswith("** The volume ")), None)
+    if end is None:
+        raise ValueError("the check did not finish")
+    verdict, body = body[end], body[:end]
+    phases = [m[1] for line in body if (m := re.fullmatch(r"\*\* Checking (.*)\.", line)) and m[1] in PHASES]
+    if phases != PHASES:
+        raise ValueError("the check skipped a step")
+    links = False
+    for line in body:
+        if any(re.fullmatch(p, line) for p in LINKS):
+            links = True
+        elif not (line[3:].startswith("Checking ") and line[12:-1] in PHASES
+                  or any(re.fullmatch(p, line) for p in KNOWN + STATUS)):
+            raise ValueError("it reports: " + line.strip())
+    clean = re.fullmatch(r"\*\* The volume .* appears to be OK\.", verdict)
+    if status == 0 and clean and not links:
+        return None
+    if status == 8 and links and verdict.endswith(" was found corrupt and needs to be repaired.") \
+            and re.search(STATUS[0], text) and "CatStat = 0x00000002" in text:
+        return "a socket's hard link count is off, as the jailbreak leaves it at every start; nothing else is wrong"
+    raise ValueError("fsck_hfs ended with status %d: %s" % (status, verdict[3:]))
+
+
+def main():
+    with open(sys.argv[1], errors="replace") as report:
+        text = report.read()
+    try:
+        note = check(text)
+    except ValueError as error:
+        sys.stderr.write(text)
+        sys.exit("Data's check: %s" % error)
+    print("==> The Data filesystem may be shrunk" + (": " + note if note else ""))
+
+
+if __name__ == "__main__":
+    main()

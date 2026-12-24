@@ -129,8 +129,21 @@ static void synthetic(void)
     request.name = "Data";
     assert(gpt_plan_append(ph, pe, be, bh, &request, &plan) == GPT_ALREADY_PRESENT);
     request.name = "Nerves";
-    stock(aligned_last - 1);
-    assert(gpt_plan_append(ph, pe, be, bh, &request, &plan) == GPT_NOT_ALIGNED);
+
+    /* Data ending with part of a chunk, as iOS makes it: that part is given up, no more. */
+    const unsigned long long parts[] = {1, chunk / 2, chunk - 1};
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned long long last = aligned_last - chunk + parts[i];
+        stock(last);
+        assert(gpt_plan_append(ph, pe, be, bh, &request, &plan) == GPT_OK);
+        assert(plan.new_last == last - parts[i] && plan.new_last + 1 - plan.new_first == request.sectors);
+        assert(plan.new_first == plan.data_last_after + 1 && (plan.new_first - DATA_FIRST) % chunk == 0);
+        assert(gpt_read(plan.primary_header, plan.primary_entries, plan.backup_entries, plan.backup_header,
+                        &table) == GPT_OK && table.entries == 3);
+        assert(table.entry[1].last == plan.data_last_after && table.entry[2].last == plan.new_last);
+        assert(!memcmp(plan.primary_entries, pe, GPT_ENTRY + 40));
+        assert(!memcmp(plan.primary_entries + GPT_ENTRY + 48, pe + GPT_ENTRY + 48, 80));
+    }
 
     /* Other partitions after Data, in any number, are carried over unchanged. */
     low_last = aligned_last - 16 * chunk;

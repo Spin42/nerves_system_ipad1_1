@@ -25,7 +25,7 @@ with IEx on its screen (serial number hidden).</em></p>
 | | |
 |---|---|
 | Model identifier | iPad1,1 (board K48AP, Apple A4) |
-| Tested on | one 16 GB iPad |
+| Tested on | two 16 GB iPads |
 | Internal flash | raw Micron NAND `2c 68 04 46`, 4 chip enables of 4096 blocks; checked from iOS before the partition table or the flash is touched, any other is refused |
 | iOS | 5.1.1 (9B206), **already jailbroken**, with OpenSSH, `openssl` and `dpkg` |
 | Computer | Linux, with a USB cable to the iPad |
@@ -181,7 +181,7 @@ partition and grow Data again. Restoring the iPad with iTunes does.
 
 ## What works
 
-Checked on one iPad1,1 (16 GB, iOS 5.1.1):
+Checked on two iPad1,1 (16 GB, iOS 5.1.1):
 
 | | |
 |---|---|
@@ -194,7 +194,7 @@ Checked on one iPad1,1 (16 GB, iOS 5.1.1):
 | Wi-Fi (`VintageNetWiFi`, WPA2), with Apple's firmware copied from iOS | yes |
 | Firmware upload (`mix upload`) into the other slot, its trial start and validation | yes |
 | Revert of an upgrade that does not validate | not yet checked on a device |
-| Shrinking Data and adding "Nerves" from iOS | not yet checked on a device |
+| Shrinking Data and adding "Nerves" from iOS | yes, on an iPad with its original partitions |
 | Touch, GPU, audio, Bluetooth, cameras | no |
 | Starting without iOS | no |
 

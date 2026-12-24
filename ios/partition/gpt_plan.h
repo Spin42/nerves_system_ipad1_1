@@ -61,7 +61,6 @@ enum gpt_error {
     GPT_UNEXPECTED_LAYOUT, /* the second partition is not Data, or the table is full */
     GPT_ALREADY_PRESENT, /* a partition with the requested name exists */
     GPT_BAD_REQUEST,     /* size not a positive number of chunks, or too large */
-    GPT_NOT_ALIGNED,     /* the Data partition is not a whole number of chunks */
     GPT_NOT_FOUND,       /* no partition has the name to rename */
 };
 
@@ -89,9 +88,9 @@ struct gpt_plan {
     unsigned char primary_header[GPT_SECTOR], primary_entries[GPT_SECTOR];
 };
 
-/* Shrink the second partition, Data, by request->sectors and append one
- * entry for the released range. Every other entry is carried over unchanged,
- * however many there are. Inputs are left untouched. */
+/* Shrink the second partition, Data, by request->sectors, and by the part of
+ * a chunk it ends with if any, and append one entry for the released range.
+ * Every other entry is carried over unchanged, however many there are. Inputs are left untouched. */
 enum gpt_error gpt_plan_append(const unsigned char primary_header[GPT_SECTOR],
                                const unsigned char primary_entries[GPT_SECTOR],
                                const unsigned char backup_entries[GPT_SECTOR],

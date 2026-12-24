@@ -26,6 +26,7 @@ else
     "$out/test_gpt_plan"
     echo "gpt_plan: no captured table in $fixtures; synthetic tables only"
 fi
+python3 "$root/test/test_check_data_report.py"
 build test_uboot_env "$root/test/test_uboot_env.c" "$root/ios/lib/uboot_env.c"
 "$out/test_uboot_env"
 build test_slot "$root/test/test_slot.c" "$root/ios/lib/slot.c" "$root/ios/lib/uboot_env.c"

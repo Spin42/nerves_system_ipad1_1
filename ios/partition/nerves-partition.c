@@ -12,8 +12,8 @@
  *   - a partition named Nerves: nothing to do;
  *   - a 1 GiB partition named Linux: it is renamed Nerves (its contents
  *     are left to the firmware installation to replace);
- *   - otherwise Data's HFS volume is shrunk by 1 GiB with Apple's own
- *     resize request while mounted, and one entry is appended for the
+ *   - otherwise Data's HFS volume is shrunk by 1 GiB, and to a whole number
+ *     of LwVM chunks, with Apple's own resize request while mounted, and one entry is appended for the
  *     released range. Other partitions are left as they are.
  * The table is written backup entries, backup header, primary header,
  * primary entries, each only while all four still hold what the plan was

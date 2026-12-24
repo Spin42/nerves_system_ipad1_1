@@ -93,7 +93,9 @@ if [ -z "$node" ]; then
     if printf '%s\n' "$plan" | grep -q '^plan: shrink'; then
         # fsck_hfs refuses a live check whose output goes to the volume it
         # checks, so the report is kept in memory.
-        "${ssh[@]}" 'report=$(/sbin/fsck_hfs -n -l /dev/disk0s1s2 2>&1) || { echo "$report"; exit 1; }' ||
+        "${ssh[@]}" 'report=$(/sbin/fsck_hfs -d -n -l /dev/disk0s1s2 2>&1); echo "status $?"; echo "$report"' \
+            < /dev/null > "$work/data-report" || true
+        python3 "$root/scripts/check-data-report" "$work/data-report" ||
             { echo "the Data filesystem did not pass its check; nothing was changed" >&2; exit 1; }
     fi
     set +e

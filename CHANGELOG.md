@@ -7,6 +7,9 @@
 * Flash reads go through the DMA controller and its AES engine, on both buses
   at once
 * The processor's L2 cache is on
+* The installer makes the partition on an iPad whose Data partition is as iOS
+  made it, and accepts the hard link count the jailbreak leaves wrong at every
+  start
 
 ## v0.1.0
 
