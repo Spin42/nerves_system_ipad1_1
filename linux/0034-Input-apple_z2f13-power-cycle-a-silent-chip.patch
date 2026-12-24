@@ -1,0 +1,137 @@
+Subject: [PATCH] Input: apple_z2f13 - power cycle a silent chip
+
+A reset alone does not always bring the iPad 1's touch controller back:
+its firmware then loads but does not start, while it does after its
+supplies were off. Take them away for every restart, and try again
+later instead of giving up.
+---
+diff --git a/drivers/input/touchscreen/apple_z2f13.c b/drivers/input/touchscreen/apple_z2f13.c
+--- a/drivers/input/touchscreen/apple_z2f13.c
++++ b/drivers/input/touchscreen/apple_z2f13.c
+@@ -48,6 +48,8 @@
+ #define Z2_MAX_FRAME	1024
+ #define Z2_MAX_TOUCHES	11
+ 
++#define RESTART_DELAY	msecs_to_jiffies(5000)
++
+ #define FRAME_HEADER	24
+ #define FRAME_COUNT	16
+ #define TOUCH_ID	0
+@@ -68,14 +70,27 @@ struct z2 {
+ 	struct gpio_desc *reset, *download, *irq_gpio;
+ 	struct regulator_bulk_data supplies[2];
+ 	struct completion attn;
+-	struct work_struct restart;
++	struct delayed_work restart;
+ 	const u8 *fw, *cal;
+ 	size_t fw_size, cal_size;
+-	bool running;
++	bool running, powered;
+ 	u8 seq;
+ 	u8 *tx, *rx;
+ };
+ 
++static int z2_power(struct z2 *z, bool on)
++{
++	int ret;
++
++	if (z->powered == on)
++		return 0;
++	ret = on ? regulator_bulk_enable(2, z->supplies) :
++		   regulator_bulk_disable(2, z->supplies);
++	if (!ret)
++		z->powered = on;
++	return ret;
++}
++
+ static u16 z2_sum(const u8 *p, size_t n)
+ {
+ 	u16 sum = 0;
+@@ -441,7 +456,7 @@ static irqreturn_t z2_irq(int irq, void *data)
+ 		/* A chip that reset itself holds the line: no edge would come. */
+ 		if (bad == 3) {
+ 			WRITE_ONCE(z->running, false);
+-			schedule_work(&z->restart);
++			schedule_delayed_work(&z->restart, 0);
+ 			break;
+ 		}
+ 	}
+@@ -463,7 +478,7 @@ static void z2_run(struct z2 *z)
+ 
+ static void z2_restart(struct work_struct *work)
+ {
+-	struct z2 *z = container_of(work, struct z2, restart);
++	struct z2 *z = container_of(to_delayed_work(work), struct z2, restart);
+ 	int i, ret = 0;
+ 
+ 	dev_warn(&z->spi->dev, "the chip stopped answering: restarting it\n");
+@@ -472,6 +487,11 @@ static void z2_restart(struct work_struct *work)
+ 	input_sync(z->input);
+ 	for (i = 0; i < 3; i++) {
+ 		gpiod_set_value_cansleep(z->reset, 1);
++		z2_power(z, false);
++		msleep(50);
++		ret = z2_power(z, true);
++		if (ret)
++			break;
+ 		msleep(20);
+ 		ret = z2_start(z);
+ 		if (!ret) {
+@@ -481,7 +501,8 @@ static void z2_restart(struct work_struct *work)
+ 		}
+ 	}
+ 	gpiod_set_value_cansleep(z->reset, 1);
+-	dev_err(&z->spi->dev, "the chip does not start again: %d\n", ret);
++	dev_err_ratelimited(&z->spi->dev, "the chip does not start again: %d\n", ret);
++	schedule_delayed_work(&z->restart, RESTART_DELAY);
+ }
+ 
+ static int z2_probe(struct spi_device *spi)
+@@ -498,7 +519,7 @@ static int z2_probe(struct spi_device *spi)
+ 	z->spi = spi;
+ 	z->seq = 1;
+ 	init_completion(&z->attn);
+-	INIT_WORK(&z->restart, z2_restart);
++	INIT_DELAYED_WORK(&z->restart, z2_restart);
+ 	spi_set_drvdata(spi, z);
+ 
+ 	z->supplies[0].supply = "clk32k";
+@@ -556,7 +577,7 @@ static int z2_probe(struct spi_device *spi)
+ 	if (ret)
+ 		goto out_fw;
+ 
+-	ret = regulator_bulk_enable(2, z->supplies);
++	ret = z2_power(z, true);
+ 	if (ret)
+ 		goto out_fw;
+ 	usleep_range(5000, 6000);
+@@ -576,7 +597,7 @@ static int z2_probe(struct spi_device *spi)
+ 
+ out_off:
+ 	gpiod_set_value_cansleep(z->reset, 1);
+-	regulator_bulk_disable(2, z->supplies);
++	z2_power(z, false);
+ out_fw:
+ 	release_firmware(cal);
+ 	release_firmware(fw);
+@@ -590,7 +611,7 @@ static int z2_drain(struct device *dev)
+ 	int irq = gpiod_to_irq(z->irq_gpio);
+ 	int i;
+ 
+-	flush_work(&z->restart);
++	flush_delayed_work(&z->restart);
+ 	disable_irq(irq);
+ 	for (i = 0; z->running && i < 16 && gpiod_get_value_cansleep(z->irq_gpio); i++)
+ 		z2_read_frame(z);
+@@ -607,9 +628,9 @@ static void z2_remove(struct spi_device *spi)
+ 	dev_pm_clear_wake_irq(&spi->dev);
+ 	device_init_wakeup(&spi->dev, false);
+ 	disable_irq(gpiod_to_irq(z->irq_gpio));
+-	cancel_work_sync(&z->restart);
++	cancel_delayed_work_sync(&z->restart);
+ 	gpiod_set_value_cansleep(z->reset, 1);
+-	regulator_bulk_disable(2, z->supplies);
++	z2_power(z, false);
+ }
+ 
+ static const struct of_device_id z2_match[] = {

@@ -1,0 +1,21 @@
+Subject: [PATCH] Input: apple_z2f13 - keep touches on the panel
+
+A touch at the edge may lie outside the digitizer's range. An inverted
+axis would turn it into one far away.
+---
+diff --git a/drivers/input/touchscreen/apple_z2f13.c b/drivers/input/touchscreen/apple_z2f13.c
+--- a/drivers/input/touchscreen/apple_z2f13.c
++++ b/drivers/input/touchscreen/apple_z2f13.c
+@@ -385,8 +385,10 @@ static void z2_report(struct z2 *z, const u8 *data, size_t len)
+ 		input_mt_slot(z->input, slot);
+ 		input_mt_report_slot_state(z->input, MT_TOOL_FINGER, true);
+ 		touchscreen_report_pos(z->input, &z->prop,
+-				       max_t(int, 0, (s16)get_unaligned_le16(t + TOUCH_X)),
+-				       max_t(int, 0, (s16)get_unaligned_le16(t + TOUCH_Y)), true);
++				       clamp_t(int, (s16)get_unaligned_le16(t + TOUCH_X), 0,
++					       z->prop.max_x),
++				       clamp_t(int, (s16)get_unaligned_le16(t + TOUCH_Y), 0,
++					       z->prop.max_y), true);
+ 		input_report_abs(z->input, ABS_MT_TOUCH_MAJOR, get_unaligned_le16(t + TOUCH_MAJOR));
+ 		input_report_abs(z->input, ABS_MT_TOUCH_MINOR, get_unaligned_le16(t + TOUCH_MINOR));
+ 	}

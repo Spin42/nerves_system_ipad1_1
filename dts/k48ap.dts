@@ -302,6 +302,10 @@
 				reset-gpios = <&gpio 20 GPIO_ACTIVE_LOW>;
 				download-gpios = <&gpio 15 GPIO_ACTIVE_LOW>;
 				attention-gpios = <&gpio 21 GPIO_ACTIVE_LOW>;
+				/* The digitizer is upright, the panel is scanned out sideways. */
+				touchscreen-swapped-x-y;
+				touchscreen-inverted-x;
+				touchscreen-inverted-y;
 				wakeup-source;
 			};
 		};

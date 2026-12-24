@@ -247,7 +247,7 @@ Checked on two iPad1,1 (16 GB, iOS 5.1.1):
 | Shrinking Data and adding "Nerves" from iOS | yes, on an iPad with its original partitions |
 | Screen through DRM (`/dev/dri/card0`): page flips at 60 Hz | yes |
 | GPU (PowerVR SGX535): OpenGL ES 2 through EGL and GBM, `/dev/dri/renderD128` | yes |
-| Touchscreen, with Apple's firmware and the iPad's calibration copied from iOS | starts and restarts by itself; not yet checked with fingers |
+| Touchscreen, with Apple's firmware and the iPad's calibration copied from iOS | yes, up to 11 fingers, restarts by itself; one finger tried |
 | Speakers and microphone (ALSA) | yes |
 | Headphone jack, headset microphone and button | simulated only |
 | Bluetooth adapter (`hci0`), with Apple's firmware copied from iOS | starts and scans with BlueZ (`ipad1-bluetooth start`); no device paired yet |
@@ -256,7 +256,7 @@ Checked on two iPad1,1 (16 GB, iOS 5.1.1):
 | USB host, through `/sys/class/usb_role` | the controllers start; no device tried |
 | Sleep, with `ipad1-sleep [SECONDS]` | yes, woken by its alarm; Home, Sleep and touch not tried in Nerves. One sleep in testing did not come back and the watchdog restarted the iPad; the cause is not known |
 | Dock video output, with `modprobe s5l8930x-dp` (`/dev/dri/card2`) | the driver loads and its display pipe runs at 60 Hz; no adapter or picture tried |
-| Video decoder (H.264, `vxd375` render node), with Apple's firmware taken from the IPSW | decodes 512x288 and 1280x720 test video exactly; no player included yet |
+| Video decoder (H.264, `vxd375` render node), with Apple's firmware taken from the IPSW | yes: 512x288 at 50 frames a second in Emerge, 1280x720 decodes in 12 ms a frame; no player included yet |
 | 3G and GPS | no |
 | Starting without iOS | no |
 
