@@ -35,7 +35,7 @@ diff --git a/drivers/watchdog/s5l8930x_wdt.c b/drivers/watchdog/s5l8930x_wdt.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/watchdog/s5l8930x_wdt.c
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,184 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Watchdog and restart on the Apple S5L8930X (A4) watchdog block, the same
@@ -47,6 +47,9 @@ new file mode 100644
 + * counter instead. The compare is 32 bits wide, which bounds the timeout
 + * to 178.9 s.
 + *
++ * Userspace cannot ping during a system sleep. The compare then moves to its
++ * furthest, so the machine must wake within 170 s; one that cannot is reset.
++ *
 + * The kernel has no other way to reset the A4, so a restart is the bite a
 + * millisecond from now. Apple's boot ROM then starts iOS again.
 + */
@@ -55,8 +58,9 @@ new file mode 100644
 +#include <linux/io.h>
 +#include <linux/kernel.h>
 +#include <linux/notifier.h>
-+#include <linux/of.h>
-+#include <linux/of_address.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++#include <linux/pm.h>
 +#include <linux/reboot.h>
 +#include <linux/watchdog.h>
 +
@@ -65,6 +69,7 @@ new file mode 100644
 +#define WDT_CTRL		0x0c
 +#define WDT_CTRL_RESET_EN	BIT(2)
 +#define WDT_HZ			24000000U
++#define WDT_MAX_SECONDS		170
 +
 +static void __iomem *wdt_base;
 +
@@ -118,7 +123,7 @@ new file mode 100644
 +	.ops = &s5l_wdt_ops,
 +	.timeout = 60,
 +	.min_timeout = 1,
-+	.max_timeout = 170,
++	.max_timeout = WDT_MAX_SECONDS,
 +};
 +
 +static int s5l_wdt_restart(struct sys_off_data *data)
@@ -151,25 +156,38 @@ new file mode 100644
 +	.priority = INT_MAX,
 +};
 +
-+static int __init s5l_wdt_init(void)
++static int s5l_wdt_suspend_noirq(struct device *dev)
++{
++	if (readl(wdt_base + WDT_CTRL) & WDT_CTRL_RESET_EN)
++		s5l_wdt_bite_in(WDT_MAX_SECONDS * WDT_HZ);
++	return 0;
++}
++
++static int s5l_wdt_resume_noirq(struct device *dev)
++{
++	if (readl(wdt_base + WDT_CTRL) & WDT_CTRL_RESET_EN)
++		s5l_wdt_ping(&s5l_wdt);
++	return 0;
++}
++
++static const struct dev_pm_ops s5l_wdt_pm_ops = {
++	NOIRQ_SYSTEM_SLEEP_PM_OPS(s5l_wdt_suspend_noirq, s5l_wdt_resume_noirq)
++};
++
++static int s5l_wdt_probe(struct platform_device *pdev)
 +{
 +	struct sys_off_handler *h;
-+	struct device_node *np;
 +	int rc;
 +
-+	np = of_find_compatible_node(NULL, NULL, "apple,s5l8930x-wdt");
-+	if (!np)
-+		return 0;
-+	wdt_base = of_iomap(np, 0);
-+	of_node_put(np);
-+	if (!wdt_base)
-+		return -ENOMEM;
++	wdt_base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(wdt_base))
++		return PTR_ERR(wdt_base);
 +
 +	register_reboot_notifier(&s5l_wdt_reboot_nb);
 +	h = register_sys_off_handler(SYS_OFF_MODE_RESTART, SYS_OFF_PRIO_DEFAULT,
 +				     s5l_wdt_restart, NULL);
 +	if (IS_ERR(h))
-+		pr_err("s5l8930x-wdt: no restart handler: %ld\n", PTR_ERR(h));
++		dev_err(&pdev->dev, "no restart handler: %ld\n", PTR_ERR(h));
 +
 +	/*
 +	 * The boot trampoline arms the bite, and so does a restart. The
@@ -182,7 +200,23 @@ new file mode 100644
 +	}
 +	rc = watchdog_register_device(&s5l_wdt);
 +	if (rc)
-+		pr_err("s5l8930x-wdt: registration failed: %d\n", rc);
++		dev_err(&pdev->dev, "registration failed: %d\n", rc);
++	/* the restart handler works without the watchdog device */
 +	return 0;
 +}
-+device_initcall(s5l_wdt_init);
++
++static const struct of_device_id s5l_wdt_match[] = {
++	{ .compatible = "apple,s5l8930x-wdt" },
++	{ }
++};
++
++static struct platform_driver s5l_wdt_driver = {
++	.probe = s5l_wdt_probe,
++	.driver = {
++		.name = "s5l8930x-wdt",
++		.of_match_table = s5l_wdt_match,
++		.pm = pm_sleep_ptr(&s5l_wdt_pm_ops),
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(s5l_wdt_driver);

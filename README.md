@@ -164,6 +164,30 @@ With ipad-bootloader installed, use `ipad-boot boot nerves` there instead.
 `… helper check` reports what a start would do without doing it. The
 helper's log is `/var/log/nerves-ipad1.log` on iOS.
 
+### Sleep
+
+`System.cmd("ipad1-sleep", [])` sleeps until Home or Sleep is pressed or the
+screen is touched; `System.cmd("ipad1-sleep", ["600"])` also wakes after 600 s.
+Wi-Fi and Bluetooth connections are lost and the USB cable's network drops.
+`heart` does not watch Erlang for the 15 minutes after a sleep. An iPad that
+does not wake is restarted by its watchdog within three minutes.
+
+### Emerge UI
+
+[Emerge](https://hex.pm/packages/emerge) 0.5.1 runs from its precompiled
+library, drawn by the CPU. This system does not export `TARGET_ABI`, so set it
+for the build:
+
+```bash
+TARGET_ABI=gnueabihf MIX_TARGET=ipad1_1 mix firmware
+```
+
+with `config :emerge, compiled_backends: [drm: [:raster]]` in
+`config/config.exs`, and `%Emerge.Config.DRM{card: "/dev/dri/card0"}` with
+`%Emerge.Config.Renderer{api: :raster}` in the viewport. One moving card runs
+at 60 frames a second, four with blurred shadows at 42, and a full-screen
+animated gradient at 21.
+
 ## When something goes wrong
 
 - **Nerves does not come up.** If the kernel started but could not reach the
@@ -203,7 +227,7 @@ Checked on two iPad1,1 (16 GB, iOS 5.1.1):
 | Accelerometer, compass, light sensor (IIO), clock, buttons | yes; buttons not pressed yet |
 | CPU at 500 MHz or 1 GHz by load | yes |
 | USB host, through `/sys/class/usb_role` | the controllers start; no device tried |
-| Sleep | not yet |
+| Sleep, with `ipad1-sleep [SECONDS]` | yes, woken by its alarm; Home, Sleep and touch not tried in Nerves. One sleep in testing did not come back and the watchdog restarted the iPad; the cause is not known |
 | GPU, video decoder, dock video output, 3G and GPS | no |
 | Starting without iOS | no |
 

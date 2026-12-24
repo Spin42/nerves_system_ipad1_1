@@ -1,0 +1,71 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# ipad1-sleep [SECONDS]: sleep until Home, Sleep or the screen is touched, or
+# for SECONDS.
+#
+# Nothing feeds the watchdog while programs are frozen, and it can wait 170 s
+# at most. A long sleep is therefore a chain of short ones: the PMU's alarm
+# wakes the iPad every two minutes. When the iPad does not wake, the watchdog
+# resets it into iOS.
+#
+# The monotonic clock goes on, and Erlang's heart restarts the iPad after 30 s
+# without a sign of life. It is stopped meanwhile, and told to snooze before it
+# goes on: it does not watch Erlang for the next 15 minutes. The watchdog
+# still resets an iPad on which heart itself does not run.
+#
+# The flash server is frozen too: no driver may read a file while it wakes, and
+# Wi-Fi and Bluetooth load firmware then, so their drivers are unbound first.
+# Connections of either are lost.
+case "$1" in *[!0-9]*) echo "usage: ipad1-sleep [SECONDS]" >&2; exit 1 ;; esac
+slice=120
+rtc=/sys/class/rtc/rtc0
+light=$(echo /sys/class/backlight/*/brightness)
+sdio=/sys/bus/platform/drivers/sdhci-apple-s5l
+wifi=$(cd $sdio 2>/dev/null && echo *.sdio)
+uart=/sys/bus/serial/drivers/hci_uart_bcm
+bt=$(cd $uart 2>/dev/null && echo serial*)
+level=$(cat "$light")
+
+# sleep_until TIME. A program that waits for the frozen flash server cannot be
+# frozen itself, and the kernel then gives up: that is common while Erlang is
+# busy, so every try is short, and has its own alarm because the last one may
+# have passed. All tries together stay below the watchdog's 60 s.
+sleep_until() {
+	slept=1
+	killall -STOP heart 2>/dev/null
+	for try in 1 2 3 4 5 6 7 8; do
+		read -r t < $rtc/since_epoch
+		at=$1
+		[ "$at" -ge $((t + 5)) ] || at=$((t + 5))
+		echo 0 > $rtc/wakealarm
+		echo $at > $rtc/wakealarm || break
+		echo freeze 2>/dev/null > /sys/power/state && slept=0 && break
+		sleep 1
+	done
+	killall -USR1 heart 2>/dev/null
+	killall -CONT heart 2>/dev/null
+	read -r t < $rtc/since_epoch
+	[ $slept = 0 ] || echo "ipad1-sleep: the kernel did not go to sleep" >&2
+	return $slept
+}
+
+[ -e "$uart/$bt" ] && echo "$bt" > $uart/unbind || bt=
+[ -e "$sdio/$wifi" ] && echo "$wifi" > $sdio/unbind || wifi=
+sync
+echo 0 > "$light"
+echo 4000 > /sys/power/pm_freeze_timeout
+
+read -r t < $rtc/since_epoch
+end=${1:+$((t + $1))}
+rc=0
+while [ -z "$end" ] || [ "$t" -lt "$end" ]; do
+	due=$((t + slice))
+	[ -z "$end" ] || [ "$end" -ge $due ] || due=$end
+	sleep_until $due || { rc=1; break; }
+	[ "$t" -ge $due ] || break		# a button or the screen
+done
+echo 0 > $rtc/wakealarm
+echo "$level" > "$light"
+[ -z "$wifi" ] || echo "$wifi" > $sdio/bind
+[ -z "$bt" ] || echo "$bt" > $uart/bind
+exit $rc
