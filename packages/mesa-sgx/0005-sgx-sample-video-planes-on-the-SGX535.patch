@@ -1,0 +1,142 @@
+Subject: [PATCH] sgx: sample imported video planes on the SGX535
+
+The texture words for R8 and RG8 planes were the SGX545's. The SGX535 has
+other format codes and takes a pitch in the first word (poulsback,
+src/raster/sgx535_texture_words.c, MIT). NV12 and YUV420 dma-bufs then work as
+GL_TEXTURE_EXTERNAL_OES, with any pitch of whole words up to 4096 texels.
+---
+--- a/src/gallium/drivers/sgx/sgx_resource.c
++++ b/src/gallium/drivers/sgx/sgx_resource.c
+@@ -330,6 +330,18 @@
+    return &res->base;
+ }
+ 
++/* The SGX535 samples a video plane with any pitch of whole 32-bit words, up to
++ * 4096 texels (R8 rows of 8192 are read wrong, on an iPad 1); everything else
++ * is in rows of a multiple of 128 bytes. */
++static bool
++import_stride_ok(const struct sgx_screen *screen, unsigned stride, unsigned cpp,
++                 bool plane)
++{
++   if (plane && screen->core && screen->core->forms == SGX_FORMS_535)
++      return stride % 4 == 0 && stride <= 4096 * cpp;
++   return stride % 128 == 0;
++}
++
+ static struct pipe_resource *
+ sgx_resource_from_handle(struct pipe_screen *pscreen,
+                          const struct pipe_resource *templ,
+@@ -347,7 +359,8 @@
+        (whandle->offset && !plane) || whandle->offset % 4 ||
+        (whandle->modifier != DRM_FORMAT_MOD_LINEAR &&
+         whandle->modifier != DRM_FORMAT_MOD_INVALID) ||
+-       whandle->stride % 128 ||
++       !import_stride_ok(screen, whandle->stride,
++                        util_format_get_blocksize(templ->format), plane) ||
+        whandle->stride < templ->width0 * util_format_get_blocksize(templ->format))
+       return NULL;
+    res = CALLOC_STRUCT(sgx_resource);
+--- a/src/gallium/drivers/sgx/sgx_texture.c
++++ b/src/gallium/drivers/sgx/sgx_texture.c
+@@ -1061,6 +1061,54 @@
+    return prsc ? ((const struct sgx_resource *)prsc)->plane_format : 0;
+ }
+ 
++/* An imported video plane on the SGX535: LINEAR, whose rows are align(w, 32)
++ * texels apart, or with the pitch in word 0 when they are not.  With a pitch
++ * the coordinates are clamped whatever the sampler says. */
++static void
++plane_words_535(const struct sgx_resource *res,
++                const struct pipe_sampler_state *sampler, uint32_t t[4])
++{
++   const struct pipe_resource *prsc = &res->base;
++   unsigned cpp = util_format_get_blocksize(prsc->format);
++   bool min_linear =
++      sampler && sampler->min_img_filter == PIPE_TEX_FILTER_LINEAR;
++   bool mag_linear =
++      sampler && sampler->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
++
++   if (res->stride == align(prsc->width0, 32) * cpp) {
++      sgx_pack(&t[0], TEXSTATE_WORD0, t0)
++      {
++         t0.no_mipmaps = true;
++         t0.unknown_30 = true;
++         t0.unknown_21_26 = 0x1f;
++         t0.wrap_t = wrap(sampler ? sampler->wrap_t : PIPE_TEX_WRAP_CLAMP);
++         t0.wrap_s = wrap(sampler ? sampler->wrap_s : PIPE_TEX_WRAP_CLAMP);
++         t0.min_linear = min_linear;
++         t0.mag_linear = mag_linear;
++      }
++   } else {
++      sgx_pack(&t[0], TEXSTATE_PITCH_WORD0, t0)
++      {
++         t0.replicate = true;
++         t0.pitch_lo = (res->pitch - 1) & 0x1ff;
++         t0.pitch_hi = (res->pitch - 1) >> 9;
++         t0.min_linear = min_linear;
++         t0.mag_linear = mag_linear;
++      }
++   }
++   sgx_pack(&t[1], TEXSTATE_WORD1, t1)
++   {
++      t1.layout = SGX_TEXSTATE_LAYOUT_LINEAR;
++      t1.format = res->plane_format == SGX_TEXSTATE_FORMAT_L8
++                     ? SGX_TEXSTATE_FORMAT_L8_535
++                     : SGX_TEXSTATE_FORMAT_LA88_535;
++      t1.width = prsc->width0 - 1;
++      t1.height = prsc->height0 - 1;
++   }
++   sgx_pack(&t[2], TEXSTATE_WORD2, t2)
++      t2.address = SGX_DEV_ADDR(res->bo.va + res->plane_offset);
++}
++
+ void
+ sgx_tex_words(const struct pipe_sampler_view *view,
+               const struct pipe_sampler_state *sampler, uint32_t t[4])
+@@ -1171,7 +1219,11 @@
+       sgx_pack(&t[2], TEXSTATE_WORD2, t2)
+          t2.address = SGX_DEV_ADDR(res->bo.va);
+    }
+-   if (!res->texture && !lin_import) {
++   bool plane_535 = res->plane_format && sgx_screen(prsc->screen)->core &&
++                    sgx_screen(prsc->screen)->core->forms == SGX_FORMS_535;
++   if (plane_535)
++      plane_words_535(res, sampler, t);
++   if (!res->texture && !lin_import && !plane_535) {
+       /* A render target, read where it is: strided (T1 layout 6), the pitch
+        * - 1 in T0 b9-11 and b17-26 in place of the mipmap and min filter
+        * bits, as the DDK's swap blit reads its back buffer (TEX.md section
+--- a/src/sgx/csbgen/tex.xml
++++ b/src/sgx/csbgen/tex.xml
+@@ -26,6 +26,8 @@
+     <value name="A8"       value="0x19"/>
+     <value name="L8"       value="0x1a"/>
+     <value name="LA88"     value="0x1b"/>
++    <value name="L8_535"   value="0x00"/>  <!-- the SGX535's codes for L8 and LA88 -->
++    <value name="LA88_535" value="0x07"/>
+     <value name="F32"      value="0x12"/>  <!-- a depth, sampled into the first channel; not filtered -->
+   </enum>
+ 
+@@ -64,6 +66,22 @@
+     <field name="wrap_t" start="3" end="5" type="WRAP"/>
+   </struct>
+ 
++  <!-- WORD0 of a LAYOUT_LINEAR surface of the SGX535 with rows further apart
++       than its width rounded up to 32 texels: the pitch - 1, in 32-bit words,
++       in place of the wrap modes (it clamps) and of the top of the mipmap
++       clamp.  The fields as poulsback describes them (github.com/ishad0w/
++       poulsback, src/raster/sgx535_texture_words.c, MIT). -->
++  <struct name="PITCH_WORD0" length="1">
++    <field name="explicit_pitch" start="31" end="31" type="bool" default="1"/>
++    <field name="replicate" start="30" end="30" type="bool"/>  <!-- L8 and LA88 -->
++    <field name="lod_bias" start="21" end="26" type="uint" default="31"/>  <!-- 31: none -->
++    <field name="pitch_hi" start="18" end="20" type="uint"/>
++    <field name="one_level" start="17" end="17" type="bool" default="1"/>
++    <field name="mag_linear" start="12" end="12" type="bool"/>
++    <field name="min_linear" start="10" end="10" type="bool"/>
++    <field name="pitch_lo" start="0" end="8" type="uint"/>
++  </struct>
++
+   <struct name="WORD1" length="1">
+     <field name="layout" start="29" end="31" type="LAYOUT"/>
+     <field name="format" start="24" end="28" type="FORMAT"/>

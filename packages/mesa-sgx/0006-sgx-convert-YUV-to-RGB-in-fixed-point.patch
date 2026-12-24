@@ -1,0 +1,435 @@
+Subject: [PATCH] sgx: convert YUV to RGB in fixed point on the SGX535
+
+A constant matrix times the channels of imported video planes takes one
+10-bit fixed-point instruction a channel, and one to spread Cb, in place of 17
+instructions in F32. NV12 to 1024x768 on an iPad 1: 12.1 ms instead of 36.7 ms,
+at most 4 of 255 levels off. Matrices beyond the format's range, such as
+BT.709's, stay in F32.
+---
+--- a/src/gallium/drivers/sgx/sgx_context.h
++++ b/src/gallium/drivers/sgx/sgx_context.h
+@@ -185,6 +185,7 @@
+    uint16_t swz[PIPE_MAX_SAMPLERS];
+    uint32_t not_bgra; /* units bound to a texture not sampled B, G, R, A
+                          ordered (sgx_tex_bgra) */
++   uint32_t l8;       /* units bound to an imported R8 video plane */
+    uint32_t depth;    /* units bound to a depth texture (sgx_tex_depth) */
+    uint32_t snorm;    /* units bound to an snorm texture, stored offset
+                          binary (sgx_tex_snorm, lower_snorm_texel) */
+--- a/src/gallium/drivers/sgx/sgx_program.c
++++ b/src/gallium/drivers/sgx/sgx_program.c
+@@ -2172,6 +2172,7 @@
+    /* (a vertex program's samples too, SGX_DEBUG=vtf: its units' variant from
+     * sgx_vs_for) */
+    opts.tex_bgra = ~not_bgra & ~(depth | shadow);
++   opts.tex_l8 = so->l8;
+    opts.tex_f32 = depth | shadow;
+    /* RGBA32 and RG32: a read of each channel's R32 plane (each read's
+     * plane in its sample info, sgx_draw.c adds it to the address) */
+@@ -2946,7 +2947,7 @@
+    unsigned srgb;
+    uint32_t srgb_filter;
+    uint16_t swz[PIPE_MAX_SAMPLERS];
+-   uint32_t not_bgra, depth;
++   uint32_t not_bgra, l8, depth;
+    uint32_t r32x4, r32x2;
+    uint32_t snorm;
+    uint32_t wrap_rep, wrap_mir;
+@@ -3004,6 +3005,8 @@
+ 
+       if (!sgx_tex_bgra(v->format) || plane)
+          k->not_bgra |= 1u << unit;
++      if (plane == SGX_TEXSTATE_FORMAT_L8)
++         k->l8 |= 1u << unit;
+       if (sgx_tex_snorm(v->format))
+          k->snorm |= 1u << unit;
+       /* a strided F32 texture's REPEAT / MIRRORED_REPEAT axes
+@@ -3096,7 +3099,7 @@
+ tex_key_is(const struct sgx_pipe_shader *v, const struct tex_key *k)
+ {
+    return v->srgb == k->srgb && v->srgb_filter == k->srgb_filter &&
+-          v->not_bgra == k->not_bgra && v->depth == k->depth &&
++          v->not_bgra == k->not_bgra && v->l8 == k->l8 && v->depth == k->depth &&
+           v->r32x4 == k->r32x4 && v->r32x2 == k->r32x2 &&
+           v->snorm == k->snorm && v->wrap_rep == k->wrap_rep &&
+           v->wrap_mir == k->wrap_mir &&
+@@ -3113,6 +3116,7 @@
+    v->srgb_filter = k->srgb_filter;
+    memcpy(v->swz, k->swz, sizeof(k->swz));
+    v->not_bgra = k->not_bgra;
++   v->l8 = k->l8;
+    v->depth = k->depth;
+    v->r32x4 = k->r32x4;
+    v->r32x2 = k->r32x2;
+--- a/src/sgx/compiler/sgx_compile.c
++++ b/src/sgx/compiler/sgx_compile.c
+@@ -4608,10 +4608,27 @@
+ 
+ /* the texel of sample s (raw: its RGBA8 register, or F16 pairs), as tex's
+  * value: unpacked, or the colour's bytes as they are */
++/* tex is read by the colour's matrix alone (find_matrix) */
++static bool
++matrix_texel(struct sgx_ctx *c, const nir_tex_instr *tex)
++{
++   for (unsigned t = 0; t < c->matrix.n; t++) {
++      if (c->matrix.term[t].tex == tex)
++         return true;
++   }
++   return false;
++}
++
+ static void
+ emit_texel(struct sgx_ctx *c, nir_tex_instr *tex, struct sgx_sample *s,
+            struct sgx_ref raw)
+ {
++   for (unsigned t = 0; t < c->matrix.n; t++) {
++      if (c->matrix.term[t].tex == tex)
++         c->matrix.term[t].raw = raw;
++   }
++   if (matrix_texel(c, tex))
++      return; /* emit_matrix reads its bytes */
+    /* the byte holding channel k (zyxw for a unit in tex_bgra) */
+    bool bgra = c->opts->tex_bgra >> s->sampler & 1;
+ #define TEXEL_LANE(k) (bgra && !((k) & 1) ? 2 - (k) : (k))
+@@ -4880,7 +4897,7 @@
+        * colour as it is keeps RGBA8 for the byte path */
+       s->f16_return = c->opts->f16_samples && tex->def.bit_size == 16 &&
+                       !raw_unit(c, tex->texture_index) &&
+-                      tex != c->colour_tex &&
++                      tex != c->colour_tex && !matrix_texel(c, tex) &&
+                       !sgx_debug(c, SGX_DBG_NO_F16_SAMPLES);
+       struct sgx_iter *it = &c->iters[c->n_iters++];
+       it->sample = true;
+@@ -4978,7 +4995,7 @@
+       s->f16_return = c->opts->f16_samples && c->opts->dep_f16_samples &&
+                       tex->def.bit_size == 16 && hi < 0 &&
+                       !raw_unit(c, tex->texture_index) &&
+-                      tex != c->colour_tex && (rd & 3) && (rd & 12) &&
++                      tex != c->colour_tex && !matrix_texel(c, tex) && (rd & 3) && (rd & 12) &&
+                       !sgx_debug(c, SGX_DBG_NO_DEP_F16) &&
+                       !sgx_debug(c, SGX_DBG_NO_F16_SAMPLES);
+       if (s->f16_return) {
+@@ -5321,6 +5338,203 @@
+    c->has_color = true;
+ }
+ 
++/* s, one channel of the colour, as terms of m: m += scale * s.  The ALU
++ * instructions on the way go into set. */
++static bool
++matrix_channel(struct sgx_ctx *c, struct sgx_matrix *m, struct set *set,
++               nir_scalar s, float scale, unsigned ch, unsigned depth)
++{
++   nir_instr *p = nir_def_instr(s.def);
++
++   if (nir_scalar_is_const(s)) {
++      m->off[ch] += scale * nir_scalar_as_float(s);
++      return true;
++   }
++   if (p->type == nir_instr_type_tex) {
++      nir_tex_instr *tex = nir_instr_as_tex(p);
++      unsigned t;
++
++      if (nir_alu_type_get_base_type(tex->dest_type) != nir_type_float ||
++          raw_unit(c, tex->texture_index))
++         return false;
++      for (t = 0; t < m->n; t++) {
++         if (m->term[t].tex == tex && m->term[t].chan == s.comp)
++            break;
++      }
++      if (t == ARRAY_SIZE(m->term))
++         return false;
++      if (t == m->n) {
++         m->term[t].tex = tex;
++         m->term[t].chan = s.comp;
++         m->n++;
++      }
++      m->term[t].k[ch] += scale;
++      return true;
++   }
++   if (p->type != nir_instr_type_alu || depth == 16)
++      return false;
++   _mesa_set_add(set, p);
++
++   nir_scalar a[3];
++   nir_op op = nir_instr_as_alu(p)->op;
++
++   if (nir_op_is_vec(op))
++      return matrix_channel(c, m, set, nir_scalar_chase_alu_src(s, s.comp),
++                            scale, ch, depth + 1);
++   if (nir_op_infos[op].output_size)
++      return false;
++   for (unsigned j = 0; j < nir_op_infos[op].num_inputs && j < 3; j++)
++      a[j] = nir_scalar_chase_alu_src(s, j);
++   switch (op) {
++   case nir_op_mov:
++   case nir_op_f2f32:
++   case nir_op_f2f16:
++   case nir_op_f2fmp:
++      return matrix_channel(c, m, set, a[0], scale, ch, depth + 1);
++   case nir_op_fadd:
++      return matrix_channel(c, m, set, a[0], scale, ch, depth + 1) &&
++             matrix_channel(c, m, set, a[1], scale, ch, depth + 1);
++   case nir_op_fmul:
++   case nir_op_fmad:
++   case nir_op_ffma:
++   case nir_op_ffma_weak: {
++      unsigned k = nir_scalar_is_const(a[1]) ? 1 : 0;
++
++      return nir_scalar_is_const(a[k]) &&
++             matrix_channel(c, m, set, a[!k],
++                            scale * nir_scalar_as_float(a[k]), ch,
++                            depth + 1) &&
++             (op == nir_op_fmul ||
++              matrix_channel(c, m, set, a[2], scale, ch, depth + 1));
++   }
++   default:
++      return false;
++   }
++}
++
++/* The matrix's C10 words, 255 to 1.0, channel 0 blue as the colour's byte 0:
++ * the offset, then a word a term.  False when a value on the way leaves
++ * C10's range. */
++static bool
++matrix_words(const struct sgx_matrix *m, uint32_t w[4])
++{
++   memset(w, 0, 4 * sizeof(*w));
++   for (unsigned ch = 0; ch < 3; ch++) {
++      float off = m->off[ch] * 255.0f;
++      int v[4], lo, hi, down, up;
++
++      for (unsigned t = 0; t < m->n; t++) {
++         float k = m->term[t].k[ch] * 255.0f;
++
++         /* (BT.601's 2.017 is 2.004 here: 1.5 levels at the most) */
++         if (fabsf(k) > 516.0f)
++            return false;
++         v[1 + t] = CLAMP(lroundf(k), -511, 511);
++         /* what the rounding takes from a texel of 1/2, gray's chroma */
++         off += (k - v[1 + t]) * (128.0f / 255.0f);
++      }
++      v[0] = lroundf(off);
++      if (abs(v[0]) > 511)
++         return false;
++      /* A sum saturates, which matters where a later term would bring it
++       * back into the colour's 0 to 255 */
++      lo = hi = v[0];
++      down = up = 0;
++      for (unsigned t = 1; t <= m->n; t++) {
++         down += MIN2(v[t], 0);
++         up += MAX2(v[t], 0);
++      }
++      for (unsigned t = 0; t <= m->n; t++) {
++         if (t) {
++            lo += MIN2(v[t], 0);
++            hi += MAX2(v[t], 0);
++            down -= MIN2(v[t], 0);
++            up -= MAX2(v[t], 0);
++         }
++         if ((lo < -512 && up) || (hi > 511 && down))
++            return false;
++         w[t] |= (v[t] & 0x3ffu) << (10 * (2 - ch));
++      }
++   }
++   return true;
++}
++
++/* The colour as matrix_channel's sums, alpha 1: a video plane's conversion to
++ * RGB, which in F32 takes an instruction a term and channel.  In C10 it is
++ * one a term (emit_matrix).  SGX535 only: sop3l there is checked on hardware
++ * for these selects. */
++static void
++find_matrix(struct sgx_ctx *c, nir_function_impl *impl)
++{
++   nir_intrinsic_instr *st = NULL;
++   struct sgx_matrix m = {0};
++   uint32_t w[4];
++
++   if (!c->opts->sgx535 || !c->opts->driver_consts)
++      return;
++   nir_foreach_block (b, impl) {
++      nir_foreach_instr (instr, b) {
++         if (instr->type != nir_instr_type_intrinsic ||
++             nir_instr_as_intrinsic(instr)->intrinsic !=
++                nir_intrinsic_store_output)
++            continue;
++         if (st)
++            return;
++         st = nir_instr_as_intrinsic(instr);
++      }
++   }
++   if (!st || nir_intrinsic_write_mask(st) != 0xf ||
++       nir_intrinsic_component(st) != 0 ||
++       (nir_intrinsic_io_semantics(st).location != FRAG_RESULT_COLOR &&
++        nir_intrinsic_io_semantics(st).location != FRAG_RESULT_DATA0))
++      return;
++
++   struct set *set = _mesa_pointer_set_create(c);
++   for (unsigned ch = 0; ch < 3; ch++) {
++      if (!matrix_channel(c, &m, set, nir_get_scalar(st->src[0].ssa, ch), 1.0f,
++                          ch, 0))
++         return;
++   }
++   /* alpha: 1 */
++   struct sgx_matrix a = {0};
++   if (!matrix_channel(c, &a, set, nir_get_scalar(st->src[0].ssa, 3), 1.0f, 0,
++                       0) ||
++       a.off[0] != 1.0f)
++      return;
++   for (unsigned t = 0; t < a.n; t++) {
++      if (a.term[t].k[0] != 0.0f)
++         return;
++   }
++   if (m.n < 2 || !matrix_words(&m, w))
++      return;
++   /* a luma plane among them: other shaders keep their precision */
++   bool plane = false;
++   for (unsigned t = 0; t < m.n; t++)
++      plane |= c->opts->tex_l8 >> m.term[t].tex->texture_index & 1;
++   if (!plane)
++      return;
++   /* nothing else reads the texels or what is made of them */
++   for (unsigned t = 0; t < m.n; t++)
++      _mesa_set_add(set, &m.term[t].tex->instr);
++   set_foreach (set, e) {
++      nir_def *d = nir_instr_def((nir_instr *)e->key);
++
++      nir_foreach_use_including_if (use, d) {
++         if (nir_src_is_if(use) ||
++             (nir_src_use_instr(use) != &st->instr &&
++              !_mesa_set_search(set, nir_src_use_instr(use))))
++            return;
++      }
++   }
++   set_foreach (set, e) {
++      if (((nir_instr *)e->key)->type == nir_instr_type_alu)
++         _mesa_set_add(c->skip, e->key);
++   }
++   _mesa_set_add(c->skip, &st->instr);
++   c->matrix = m;
++   c->has_color = true;
++}
++
+ struct c10_state {
+    unsigned busy; /* internal registers in use */
+    struct {
+@@ -5783,6 +5997,57 @@
+    }
+ }
+ 
++/* the colour from its matrix, into PA0:
++ *    pck.u8.u8 t, texel.l0, texel.l0          where a term needs it
++ *    sop3l sum, texel, k, offset or sum [c1=s0 or s0a c2=one a1=one a2=one]
++ * a term.  The texel is src0, a U8 colour; a channel comes as its alpha
++ * (s0a) or as three equal bytes; alpha is lerp(1, 1). */
++static void
++emit_matrix(struct sgx_ctx *c)
++{
++   const struct sgx_matrix *m = &c->matrix;
++   struct sgx_ref sum;
++   uint32_t w[4];
++   int lit = matrix_words(m, w) ? lit_run(c, w, 1 + m->n) : -1;
++
++   if (lit < 0) {
++      sgx_fail(c, "no literal slots left for the colour matrix");
++      return;
++   }
++   sum = ref(SGX_F_LIT, lit);
++   sum.c10 = 1;
++   for (unsigned t = 0; t < m->n; t++) {
++      unsigned unit = m->term[t].tex->texture_index;
++      unsigned chan = m->term[t].chan;
++      struct sgx_ref s[3] = {m->term[t].raw, ref(SGX_F_LIT, lit + 1 + t), sum};
++
++      if (chan != 3 && !(c->opts->tex_l8 >> unit & 1)) {
++         struct sgx_ins *p = ins_alloc(c, SGX_INS_ALU, SGX_OP_PCK_U8_U8);
++         bool bgra = c->opts->tex_bgra >> unit & 1;
++
++         s[0].lane = bgra && !(chan & 1) ? 2 - chan : chan;
++         p->nops = 3;
++         p->op[0] = vref(new_vreg(c, 1), 0);
++         p->op[1] = p->op[2] = s[0];
++         fld(p, SGX_FLD_DMASK, 15);
++         emit(c, p);
++         s[0] = p->op[0];
++      }
++      s[1].c10 = 1;
++      if (t + 1 < m->n) {
++         sum = vref(new_vreg(c, 1), 0);
++         sum.c10 = 1;
++      } else {
++         sum = ref(SGX_F_PA, 0);
++      }
++      const int f[] = {SGX_FLD_COP, 0, SGX_FLD_C1, chan == 3 ? 5 : 4,
++                       SGX_FLD_C2,  8, SGX_FLD_A1, 2,
++                       SGX_FLD_A2,  2};
++      c10_sop(c, SGX_OP_SOP3L, sum, s, 3, f, 5);
++   }
++   c->colour_pa = 0;
++}
++
+ static void
+ emit_color(struct sgx_ctx *c)
+ {
+@@ -5818,6 +6083,11 @@
+       emit_feedback(c);
+       return;
+    }
++   if (c->matrix.n) {
++      emit_matrix(c);
++      emit_feedback(c);
++      return;
++   }
+    if (c->has_colour_raw && c->colour_raw_bgra) {
+       /* already in the colour's byte order: its register is the colour */
+       c->colour_pa = c->colour_raw.n;
+@@ -7776,6 +8046,7 @@
+ {
+    if (!c->opts->split_phases || c->stage != MESA_SHADER_FRAGMENT ||
+        sgx_debug(c, SGX_DBG_NO_PHASES) || c->c10_root ||
++       c->matrix.n ||
+        exec_list_length(&impl->body) != 1)
+       return false;
+    nir_instr *disc = NULL, *colour = NULL;
+@@ -7984,6 +8255,8 @@
+       if (!(opts->rt_packed & 1)) {
+          find_c10(c, impl);
+          if (!c->c10_root)
++            find_matrix(c, impl);
++         if (!c->c10_root && !c->matrix.n)
+             find_colour_source(c, impl);
+       }
+    }
+--- a/src/sgx/compiler/sgx_compiler.h
++++ b/src/sgx/compiler/sgx_compiler.h
+@@ -91,6 +91,9 @@
+     * byte 0 is blue, 2 red, the colour output's order. A texel that is the
+     * colour as it is then needs no instruction; other reads unpack zyxw */
+    uint32_t tex_bgra;
++   /* bit n set, texture unit n's texels have their red byte in the green and
++    * blue bytes too */
++   uint32_t tex_l8;
+    /* bit n set, texture unit n's texel is one 32-bit value in the first
+     * register (a depth texture, R32F, R32UI, R32I), read as (d, 0, 0, 1),
+     * an integer 1 for an integer sampler */
+--- a/src/sgx/compiler/sgx_priv.h
++++ b/src/sgx/compiler/sgx_priv.h
+@@ -233,6 +233,18 @@
+    struct set *shadow_regs; /* decl_regs read as aliases (find_shadow_regs) */
+    /* the colour as a lowp C10 expression (emit_c10) */
+    struct nir_def *c10_root;
++   /* the colour is a constant matrix times texel channels plus an offset, as
++    * a video plane's conversion to RGB (find_matrix, emit_matrix) */
++   struct sgx_matrix {
++      unsigned n; /* terms, 0 none */
++      struct {
++         struct nir_tex_instr *tex;
++         unsigned chan;
++         float k[3];
++         struct sgx_ref raw; /* the texel's register (emit_texel) */
++      } term[3];
++      float off[3];
++   } matrix;
+    /* the colour is a texel or a vec4 uniform as it is, through conversions
+     * (find_colour_source): the def the store reads, the texel, the
+     * uniform's constant number (-1 none) */
