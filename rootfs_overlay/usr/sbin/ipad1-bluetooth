@@ -1,0 +1,32 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# ipad1-bluetooth start|stop|restart: D-Bus and bluetoothd, which powers the
+# adapter on; bluetoothctl then scans and pairs. Pairings are kept in
+# /root/bluetooth (/var/lib/bluetooth).
+stop() {
+	killall bluetoothd dbus-daemon 2>/dev/null
+	i=0
+	while killall -0 bluetoothd dbus-daemon 2>/dev/null && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
+}
+
+start() {
+	killall -0 bluetoothd 2>/dev/null && exit 0
+	i=0
+	while [ ! -e /sys/class/bluetooth/hci0 ] && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
+	[ -e /sys/class/bluetooth/hci0 ] || { echo "ipad1-bluetooth: no hci0" >&2; exit 1; }
+	mkdir -p /run/dbus /tmp/dbus
+	[ -d /root/bluetooth ] || mkdir -m 700 /root/bluetooth
+	rm -f /run/dbus-daemon.pid /run/messagebus.pid
+	dbus-uuidgen --ensure
+	dbus-daemon --system --fork >/dev/null 2>&1 || { echo "ipad1-bluetooth: no system bus" >&2; exit 1; }
+	# keyboards and mice
+	modprobe -a hidp uhid 2>/dev/null
+	setsid /usr/libexec/bluetooth/bluetoothd >/dev/null 2>&1 </dev/null &
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart) stop; start ;;
+*) echo "usage: ipad1-bluetooth start|stop|restart" >&2; exit 1 ;;
+esac

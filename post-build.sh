@@ -9,3 +9,8 @@ cp -rf $NERVES_DEFCONFIG_DIR/fwup_include $BINARIES_DIR
 # driver looks for its own under apple.
 mkdir -p "$TARGET_DIR/lib/firmware/brcm"
 ln -sfn brcm "$TARGET_DIR/lib/firmware/apple"
+# D-Bus's machine id lasts one start; Bluetooth pairings are application data.
+# The links are relative and have targets, because a rebuild installs through them.
+mkdir -p "$TARGET_DIR/var/lib" "$TARGET_DIR/tmp/dbus" "$TARGET_DIR/root/bluetooth"
+ln -sfn ../../tmp/dbus "$TARGET_DIR/var/lib/dbus"
+ln -sfn ../../root/bluetooth "$TARGET_DIR/var/lib/bluetooth"

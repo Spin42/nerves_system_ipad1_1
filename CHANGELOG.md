@@ -8,6 +8,7 @@
   `mix ipad1.prepare` and `mix ipad1.install` again
 * OpenGL ES 2 on the GPU, through the `powervr_sgx` kernel driver and Mesa
 * `ipad1-sleep [SECONDS]` puts the iPad to sleep
+* BlueZ, started by `ipad1-bluetooth start`
 * A driver for video on the dock connector, not yet tried with an adapter:
   `modprobe s5l8930x-dp`
 * The screen is a DRM device with page flips; `/dev/fb0` is still there

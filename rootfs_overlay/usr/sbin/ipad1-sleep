@@ -49,6 +49,7 @@ sleep_until() {
 	return $slept
 }
 
+killall -0 bluetoothd 2>/dev/null && btd=1 && ipad1-bluetooth stop || btd=
 [ -e "$uart/$bt" ] && echo "$bt" > $uart/unbind || bt=
 [ -e "$sdio/$wifi" ] && echo "$wifi" > $sdio/unbind || wifi=
 sync
@@ -68,4 +69,5 @@ echo 0 > $rtc/wakealarm
 echo "$level" > "$light"
 [ -z "$wifi" ] || echo "$wifi" > $sdio/bind
 [ -z "$bt" ] || echo "$bt" > $uart/bind
+[ -z "$btd" ] || ipad1-bluetooth start
 exit $rc

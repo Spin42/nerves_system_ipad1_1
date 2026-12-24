@@ -172,6 +172,22 @@ Wi-Fi and Bluetooth connections are lost and the USB cable's network drops.
 `heart` does not watch Erlang for the 15 minutes after a sleep. An iPad that
 does not wake is restarted by its watchdog within three minutes.
 
+### Bluetooth
+
+`System.cmd("ipad1-bluetooth", ["start"])` starts D-Bus and BlueZ's
+`bluetoothd`; `stop` and `restart` do what they say. Nothing starts them at
+boot. The adapter is a classic one (Bluetooth 2.1), without Low Energy.
+Keyboards and mice become input devices. Pairings are kept in
+`/root/bluetooth`.
+
+An application talks to `bluetoothd` over the system bus. By hand, from a
+shell, send commands to `bluetoothctl`'s standard input; without a terminal it
+prints nothing for commands given as arguments:
+
+```sh
+(echo "scan on"; sleep 15; echo devices; sleep 1) | bluetoothctl
+```
+
 ### Emerge UI
 
 [Emerge](https://hex.pm/packages/emerge) 0.5.1 runs from its precompiled
@@ -233,7 +249,7 @@ Checked on two iPad1,1 (16 GB, iOS 5.1.1):
 | Touchscreen, with Apple's firmware and the iPad's calibration copied from iOS | starts and restarts by itself; not yet checked with fingers |
 | Speakers and microphone (ALSA) | yes |
 | Headphone jack, headset microphone and button | simulated only |
-| Bluetooth adapter (`hci0`), with Apple's firmware copied from iOS | starts; pairing not tried, and no Bluetooth stack is included |
+| Bluetooth adapter (`hci0`), with Apple's firmware copied from iOS | starts and scans with BlueZ (`ipad1-bluetooth start`); no device paired yet |
 | Accelerometer, compass, light sensor (IIO), clock, buttons | yes; buttons not pressed yet |
 | CPU at 500 MHz or 1 GHz by load | yes |
 | USB host, through `/sys/class/usb_role` | the controllers start; no device tried |
