@@ -7,6 +7,8 @@
   The touchscreen and Bluetooth need the new launcher package: run
   `mix ipad1.prepare` and `mix ipad1.install` again
 * `ipad1-sleep [SECONDS]` puts the iPad to sleep
+* A driver for video on the dock connector, not yet tried with an adapter:
+  `modprobe s5l8930x-dp`
 * The screen is a DRM device with page flips; `/dev/fb0` is still there
 * On a computer's USB port the battery no longer drains: the screen starts at
   half its range and the charger takes 500 mA (`ipad1-power`)

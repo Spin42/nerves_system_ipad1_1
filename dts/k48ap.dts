@@ -157,6 +157,23 @@
 			interrupts = <10>;
 		};
 
+		/* Video on the dock connector: transmitter, second display pipe,
+		 * output block, and their power switches. The interrupts are
+		 * iOS's 45 and 43. Range 0: all 256 levels. */
+		displayport@84900000 {
+			compatible = "apple,s5l8930x-dp";
+			reg = <0x84900000 0x2000>, <0x89100000 0x7000>,
+			      <0x89600000 0x100>, <0xbf101044 0x4>,
+			      <0xbf10105c 0x4>, <0xbf101048 0x4>;
+			interrupt-parent = <&vic1>;
+			interrupts = <13>, <11>;
+			clocks = <&clk24m>;
+			clock-names = "dp";
+			samsung,link-rate = <0x0a>;
+			samsung,lane-count = <1>;
+			samsung,dynamic-range = <0>;
+		};
+
 		/* 22 ports of 8 pins: Apple's 0x1403 is pin 0x14 * 8 + 3. The
 		 * interrupt is iOS's 116, VIC3 line 20. */
 		gpio: gpio@bfa00000 {

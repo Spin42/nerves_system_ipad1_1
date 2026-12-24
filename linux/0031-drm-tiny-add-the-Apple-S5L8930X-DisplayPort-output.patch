@@ -1,0 +1,721 @@
+Subject: [PATCH] drm/tiny: add the Apple S5L8930X DisplayPort output
+
+The dock connector's video: the second display pipe feeds an Analogix
+DisplayPort transmitter, which generates the timing itself. The link to
+a real sink is untested.
+---
+diff --git a/drivers/gpu/drm/bridge/analogix/analogix_dp_core.c b/drivers/gpu/drm/bridge/analogix/analogix_dp_core.c
+--- a/drivers/gpu/drm/bridge/analogix/analogix_dp_core.c
++++ b/drivers/gpu/drm/bridge/analogix/analogix_dp_core.c
+@@ -700,6 +700,15 @@ static int analogix_dp_config_video(struct analogix_dp_device *dp)
+ 	int timeout_loop = 0;
+ 	int done_count = 0;
+ 
++	if (dp->plat_data->dev_type == S5L8930X_DP) {
++		analogix_dp_set_video_color_format(dp);
++		analogix_dp_config_video_master_mode(dp);
++		analogix_dp_enable_video_mute(dp, 0);
++		analogix_dp_start_video(dp);
++		dp->plat_data->video_start(dp->plat_data);
++		return 0;
++	}
++
+ 	analogix_dp_config_video_slave_mode(dp);
+ 
+ 	analogix_dp_set_video_color_format(dp);
+@@ -1314,6 +1323,8 @@ static void analogix_dp_bridge_disable(struct drm_bridge *bridge)
+ 
+ 	disable_irq(dp->irq);
+ 
++	if (dp->plat_data->video_stop)
++		dp->plat_data->video_stop(dp->plat_data);
+ 	analogix_dp_set_analog_power_down(dp, POWER_ALL, 1);
+ 
+ 	pm_runtime_put_sync(dp->dev);
+@@ -1400,6 +1411,8 @@ static void analogix_dp_bridge_mode_set(struct drm_bridge *bridge,
+ 	struct device_node *dp_node = dp->dev->of_node;
+ 	int vic;
+ 
++	drm_mode_copy(&dp->mode, mode);
++
+ 	/* Input video interlaces & hsync pol & vsync pol */
+ 	video->interlaced = !!(mode->flags & DRM_MODE_FLAG_INTERLACE);
+ 	video->v_sync_polarity = !!(mode->flags & DRM_MODE_FLAG_NVSYNC);
+@@ -1514,6 +1527,7 @@ static int analogix_dp_dt_parse_pdata(struct analogix_dp_device *dp)
+ 		video_info->max_lane_count = 0x04;
+ 		break;
+ 	case EXYNOS_DP:
++	case S5L8930X_DP:
+ 		/*
+ 		 * NOTE: those property parseing code is used for
+ 		 * providing backward compatibility for samsung platform.
+diff --git a/drivers/gpu/drm/bridge/analogix/analogix_dp_core.h b/drivers/gpu/drm/bridge/analogix/analogix_dp_core.h
+--- a/drivers/gpu/drm/bridge/analogix/analogix_dp_core.h
++++ b/drivers/gpu/drm/bridge/analogix/analogix_dp_core.h
+@@ -161,6 +161,7 @@ struct analogix_dp_device {
+ 	void __iomem		*reg_base;
+ 
+ 	struct video_info	video_info;
++	struct drm_display_mode	mode;
+ 	struct link_train	link_train;
+ 	struct phy		*phy;
+ 	int			dpms_mode;
+@@ -179,6 +180,7 @@ struct analogix_dp_device {
+ void analogix_dp_enable_video_mute(struct analogix_dp_device *dp, bool enable);
+ void analogix_dp_stop_video(struct analogix_dp_device *dp);
+ void analogix_dp_lane_swap(struct analogix_dp_device *dp, bool enable);
++void analogix_dp_config_video_master_mode(struct analogix_dp_device *dp);
+ void analogix_dp_init_analog_param(struct analogix_dp_device *dp);
+ void analogix_dp_init_interrupt(struct analogix_dp_device *dp);
+ void analogix_dp_reset(struct analogix_dp_device *dp);
+diff --git a/drivers/gpu/drm/bridge/analogix/analogix_dp_reg.c b/drivers/gpu/drm/bridge/analogix/analogix_dp_reg.c
+--- a/drivers/gpu/drm/bridge/analogix/analogix_dp_reg.c
++++ b/drivers/gpu/drm/bridge/analogix/analogix_dp_reg.c
+@@ -1053,3 +1053,37 @@ ssize_t analogix_dp_transfer(struct analogix_dp_device *dp,
+ 
+ 	return -EREMOTEIO;
+ }
++
++void analogix_dp_config_video_master_mode(struct analogix_dp_device *dp)
++{
++	const struct drm_display_mode *mode = &dp->mode;
++	u32 reg;
++
++	reg = readl(dp->reg_base + ANALOGIX_DP_FUNC_EN_1);
++	reg &= ~MASTER_VID_FUNC_EN_N;
++	reg |= SLAVE_VID_FUNC_EN_N;
++	writel(reg, dp->reg_base + ANALOGIX_DP_FUNC_EN_1);
++
++	reg = readl(dp->reg_base + ANALOGIX_DP_VIDEO_CTL_10);
++	reg &= ~(INTERACE_SCAN_CFG | VSYNC_POLARITY_CFG | HSYNC_POLARITY_CFG);
++	reg |= dp->video_info.v_sync_polarity << 1 | dp->video_info.h_sync_polarity;
++	writel(reg, dp->reg_base + ANALOGIX_DP_VIDEO_CTL_10);
++
++	writel(mode->htotal, dp->reg_base + ANALOGIX_DP_MASTER_H_TOTAL);
++	writel(mode->hsync_start - mode->hdisplay, dp->reg_base + ANALOGIX_DP_MASTER_H_FRONT_PORCH);
++	writel(mode->htotal - mode->hsync_end, dp->reg_base + ANALOGIX_DP_MASTER_H_BACK_PORCH);
++	writel(mode->hdisplay, dp->reg_base + ANALOGIX_DP_MASTER_H_ACTIVE);
++	writel(mode->vtotal, dp->reg_base + ANALOGIX_DP_MASTER_V_TOTAL);
++	writel(mode->vsync_start - mode->vdisplay, dp->reg_base + ANALOGIX_DP_MASTER_V_FRONT_PORCH);
++	writel(mode->vtotal - mode->vsync_end, dp->reg_base + ANALOGIX_DP_MASTER_V_BACK_PORCH);
++	writel(mode->vdisplay, dp->reg_base + ANALOGIX_DP_MASTER_V_ACTIVE);
++
++	/* pixel clock over half the link clock: a link rate unit is 27 MHz */
++	writel(mode->clock, dp->reg_base + ANALOGIX_DP_MASTER_M);
++	writel(dp->link_train.link_rate * 13500, dp->reg_base + ANALOGIX_DP_MASTER_N);
++	writel(0, dp->reg_base + ANALOGIX_DP_M_VID_GEN_FILTER_TH);
++	analogix_dp_set_video_cr_mn(dp, CALCULATED_M, 0, 0);
++
++	writel(AUDIO_MODE_SPDIF_MODE, dp->reg_base + ANALOGIX_DP_SOC_GENERAL_CTL);
++	analogix_dp_enable_video_master(dp, 1);
++}
+diff --git a/drivers/gpu/drm/bridge/analogix/analogix_dp_reg.h b/drivers/gpu/drm/bridge/analogix/analogix_dp_reg.h
+--- a/drivers/gpu/drm/bridge/analogix/analogix_dp_reg.h
++++ b/drivers/gpu/drm/bridge/analogix/analogix_dp_reg.h
+@@ -116,6 +116,17 @@
+ #define ANALOGIX_DP_BUF_DATA_0			0x7C0
+ 
+ #define ANALOGIX_DP_SOC_GENERAL_CTL		0x800
++/* the timing of the master video mode, on the Apple S5L8930X */
++#define ANALOGIX_DP_MASTER_H_TOTAL		0x804
++#define ANALOGIX_DP_MASTER_V_TOTAL		0x808
++#define ANALOGIX_DP_MASTER_H_FRONT_PORCH	0x80C
++#define ANALOGIX_DP_MASTER_H_BACK_PORCH		0x810
++#define ANALOGIX_DP_MASTER_H_ACTIVE		0x814
++#define ANALOGIX_DP_MASTER_V_FRONT_PORCH	0x818
++#define ANALOGIX_DP_MASTER_V_BACK_PORCH		0x81C
++#define ANALOGIX_DP_MASTER_V_ACTIVE		0x820
++#define ANALOGIX_DP_MASTER_M			0x824
++#define ANALOGIX_DP_MASTER_N			0x828
+ 
+ #define ANALOGIX_DP_CRC_CON			0x890
+ 
+diff --git a/drivers/gpu/drm/tiny/Kconfig b/drivers/gpu/drm/tiny/Kconfig
+--- a/drivers/gpu/drm/tiny/Kconfig
++++ b/drivers/gpu/drm/tiny/Kconfig
+@@ -87,6 +87,16 @@ config DRM_S5L8930X
+ 	help
+ 	  The display of the iPad 1, as its bootloader sets it up.
+ 
++config DRM_S5L8930X_DP
++	tristate "Apple S5L8930X DisplayPort output"
++	depends on DRM_S5L8930X
++	select DRM_ANALOGIX_DP
++	select DRM_DISPLAY_DP_HELPER
++	select DRM_DISPLAY_HELPER
++	help
++	  Video on the dock connector of the iPad 1, for its HDMI and VGA
++	  adapters.
++
+ config DRM_SIMPLEDRM
+ 	tristate "Simple framebuffer driver"
+ 	depends on DRM && MMU
+diff --git a/drivers/gpu/drm/tiny/Makefile b/drivers/gpu/drm/tiny/Makefile
+--- a/drivers/gpu/drm/tiny/Makefile
++++ b/drivers/gpu/drm/tiny/Makefile
+@@ -7,6 +7,7 @@ obj-$(CONFIG_DRM_GM12U320)		+= gm12u320.o
+ obj-$(CONFIG_DRM_OFDRM)			+= ofdrm.o
+ obj-$(CONFIG_DRM_PANEL_MIPI_DBI)	+= panel-mipi-dbi.o
+ obj-$(CONFIG_DRM_S5L8930X)		+= s5l8930x.o
++obj-$(CONFIG_DRM_S5L8930X_DP)		+= s5l8930x-dp.o
+ obj-$(CONFIG_DRM_SIMPLEDRM)		+= simpledrm.o
+ obj-$(CONFIG_TINYDRM_HX8357D)		+= hx8357d.o
+ obj-$(CONFIG_TINYDRM_ILI9163)		+= ili9163.o
+diff --git a/drivers/gpu/drm/tiny/s5l8930x-dp.c b/drivers/gpu/drm/tiny/s5l8930x-dp.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/gpu/drm/tiny/s5l8930x-dp.c
+@@ -0,0 +1,302 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Video output of the Apple S5L8930X (A4) on the dock connector: the second
++ * display pipe, the block that formats its pixels, and an Analogix DisplayPort
++ * transmitter. The transmitter generates the timing.
++ */
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++
++#include <drm/bridge/analogix_dp.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_connector.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_managed.h>
++#include <drm/drm_mode_config.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_probe_helper.h>
++
++#include "s5l8930x.h"
++
++/* indices of the node's registers and interrupts */
++enum { RES_DP, RES_PIPE, RES_OUT, RES_GATE_PIPE, RES_GATE_OUT, RES_GATE_DP };
++
++#define GATE_ON			0xf
++#define GATE_ACK		0xf0
++
++#define PIPE_SIZE		0x1030
++#define PIPE_LAYERS		0x1038
++#define PIPE_DMA		0x104c
++#define PIPE_105C		0x105c
++#define PIPE_205C		0x205c
++#define PIPE_2060		0x2060
++#define UI0_CTRL		0x4040
++#define UI0_404C		0x404c
++#define UI0_SIZE		0x4060
++#define UI0_4074		0x4074
++#define UI0_4078		0x4078
++
++#define OUT_CTRL		0x00
++#define CTRL_START		9
++#define CTRL_STOPPED		BIT(1)
++#define OUT_FORMAT		0x04
++#define FORMAT_RGB		0x23
++#define OUT_RESET		0x08
++#define OUT_IRQ_ENABLE		0x10
++#define OUT_1C			0x1c
++#define OUT_INTERLACE		0x24
++#define OUT_HEIGHT		0x34
++#define OUT_WIDTH		0x40
++#define OUT_RANGE		0x4c
++#define OUT_VSTART		0x6c
++#define OUT_BORDER		0x78
++#define OUT_BORDER2		0x7c
++
++/* one lane of 2.7 Gbit/s carries 270 MB/s, 3 bytes a pixel */
++#define MAX_CLOCK		90000
++
++struct s5l_dp {
++	struct s5l_drm s;
++	struct analogix_dp_plat_data plat;
++	struct analogix_dp_device *adp;
++	void __iomem *out;
++	void __iomem *gate[3];
++};
++
++static struct s5l_dp *to_dp(struct s5l_drm *s)
++{
++	return container_of(s, struct s5l_dp, s);
++}
++
++static int s5l_dp_gate(void __iomem *gate, bool on)
++{
++	u32 v, state = on ? GATE_ON : 0;
++
++	writel((readl(gate) & ~GATE_ON) | state, gate);
++	return readl_poll_timeout(gate, v, (v & GATE_ACK) == state << 4, 10, 10000);
++}
++
++static void s5l_dp_gates_off(void *data)
++{
++	struct s5l_dp *dp = data;
++	int i;
++
++	for (i = ARRAY_SIZE(dp->gate) - 1; i >= 0; i--)
++		s5l_dp_gate(dp->gate[i], false);
++}
++
++static void s5l_dp_out_reset(struct s5l_dp *dp)
++{
++	u32 v;
++
++	writel(1, dp->out + OUT_RESET);
++	if (readl_poll_timeout(dp->out + OUT_RESET, v, !(v & 1), 100, 5000))
++		dev_warn(dp->s.drm.dev, "the output block did not reset\n");
++}
++
++static void s5l_dp_prepare(struct s5l_drm *s, const struct drm_display_mode *mode)
++{
++	struct s5l_dp *dp = to_dp(s);
++	u32 size = mode->hdisplay << 16 | mode->vdisplay;
++
++	/* as iBoot sets up the first pipe */
++	writel(0x04000110, s->base + PIPE_DMA);
++	writel(size, s->base + PIPE_SIZE);
++	writel(0x01c001f0, s->base + PIPE_205C);
++	writel(0x90, s->base + PIPE_2060);
++	writel(0x13880801, s->base + PIPE_105C);
++	writel(1, s->base + UI0_CTRL);
++	writel(1, s->base + UI0_404C);
++	writel(size, s->base + UI0_SIZE);
++	writel(0x60, s->base + UI0_4074);
++	writel(0x20, s->base + UI0_4078);
++
++	s5l_dp_out_reset(dp);
++	writel(0, dp->out + OUT_1C);
++	writel(0, dp->out + OUT_INTERLACE);
++	writel(mode->hdisplay - 1, dp->out + OUT_WIDTH);
++	writel(mode->vdisplay - 1, dp->out + OUT_HEIGHT);
++	writel(mode->vtotal - mode->vsync_start - 2, dp->out + OUT_VSTART);
++	writel(0, dp->out + OUT_RANGE);
++	writel(0x00801080, dp->out + OUT_BORDER);
++	writel(FORMAT_RGB, dp->out + OUT_FORMAT);
++	writel(0, dp->out + OUT_BORDER2);
++	writel(0, dp->out + OUT_IRQ_ENABLE);
++}
++
++/* the transmitter's link is up and takes pixels */
++static void s5l_dp_video_start(struct analogix_dp_plat_data *plat)
++{
++	struct s5l_dp *dp = container_of(plat, struct s5l_dp, plat);
++
++	writel(CTRL_START, dp->out + OUT_CTRL);
++}
++
++/* the transmitter's clock runs the pipe */
++static void s5l_dp_video_stop(struct analogix_dp_plat_data *plat)
++{
++	struct s5l_dp *dp = container_of(plat, struct s5l_dp, plat);
++	u32 v;
++
++	s5l_pipe_stop(&dp->s);
++	writel(0, dp->out + OUT_CTRL);
++	if (readl_poll_timeout(dp->out + OUT_CTRL, v, v & CTRL_STOPPED, 1000, 60000))
++		dev_warn(dp->s.drm.dev, "the output block did not stop\n");
++}
++
++static int s5l_dp_attach(struct analogix_dp_plat_data *plat, struct drm_bridge *bridge,
++			 struct drm_connector *connector)
++{
++	/* the transmitter's interrupt is off while no picture is sent */
++	connector->polled = DRM_CONNECTOR_POLL_CONNECT | DRM_CONNECTOR_POLL_DISCONNECT;
++	return 0;
++}
++
++DEFINE_DRM_GEM_DMA_FOPS(s5l_dp_fops);
++
++static const struct drm_driver s5l_dp_driver = {
++	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
++	.fops = &s5l_dp_fops,
++	DRM_GEM_DMA_DRIVER_OPS,
++	.name = "s5l8930x-dp",
++	.desc = "Apple S5L8930X DisplayPort output",
++	.date = "20261224",
++	.major = 1,
++};
++
++static int s5l_dp_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct drm_device *drm;
++	struct s5l_dp *dp;
++	int i, ret;
++
++	dp = devm_drm_dev_alloc(dev, &s5l_dp_driver, struct s5l_dp, s.drm);
++	if (IS_ERR(dp))
++		return PTR_ERR(dp);
++	drm = &dp->s.drm;
++	platform_set_drvdata(pdev, drm);
++
++	dp->out = devm_platform_ioremap_resource(pdev, RES_OUT);
++	if (IS_ERR(dp->out))
++		return PTR_ERR(dp->out);
++	for (i = 0; i < ARRAY_SIZE(dp->gate); i++) {
++		dp->gate[i] = devm_platform_ioremap_resource(pdev, RES_GATE_PIPE + i);
++		if (IS_ERR(dp->gate[i]))
++			return PTR_ERR(dp->gate[i]);
++	}
++	ret = devm_add_action(dev, s5l_dp_gates_off, dp);
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(dp->gate); i++) {
++		ret = s5l_dp_gate(dp->gate[i], true);
++		if (ret)
++			return dev_err_probe(dev, ret, "power switch %d\n", i);
++	}
++
++	dp->plat.dev_type = S5L8930X_DP;
++	dp->plat.attach = s5l_dp_attach;
++	dp->plat.video_start = s5l_dp_video_start;
++	dp->plat.video_stop = s5l_dp_video_stop;
++	dp->adp = analogix_dp_probe(dev, &dp->plat);
++	if (IS_ERR(dp->adp))
++		return PTR_ERR(dp->adp);
++
++	ret = drmm_mode_config_init(drm);
++	if (ret)
++		return ret;
++	drm->mode_config.max_width = 1920;
++	drm->mode_config.max_height = 4096;
++	drm->mode_config.preferred_depth = 24;
++	drm->mode_config.funcs = &s5l_mode_config_funcs;
++	dp->s.prepare = s5l_dp_prepare;
++	dp->s.max_clock = MAX_CLOCK;
++	ret = s5l_pipe_setup(&dp->s, pdev, RES_PIPE, NULL);
++	if (ret)
++		return ret;
++
++	dp->plat.encoder = &dp->s.pipe.encoder;
++	ret = analogix_dp_bind(dp->adp, drm);
++	if (ret)
++		return ret;
++	/* sets up the transmitter, for its detection of a cable */
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret)
++		goto unbind;
++	drm_mode_config_reset(drm);
++	drm_kms_helper_poll_init(drm);
++	ret = drm_dev_register(drm, 0);
++	if (!ret)
++		return 0;
++	drm_kms_helper_poll_fini(drm);
++	pm_runtime_put_sync(dev);
++unbind:
++	analogix_dp_unbind(dp->adp);
++	return ret;
++}
++
++static void s5l_dp_remove(struct platform_device *pdev)
++{
++	struct drm_device *drm = platform_get_drvdata(pdev);
++	struct s5l_dp *dp = container_of(drm, struct s5l_dp, s.drm);
++
++	drm_kms_helper_poll_fini(drm);
++	drm_dev_unregister(drm);
++	drm_atomic_helper_shutdown(drm);
++	pm_runtime_put_sync(&pdev->dev);
++	analogix_dp_unbind(dp->adp);
++}
++
++static int s5l_dp_runtime_suspend(struct device *dev)
++{
++	struct drm_device *drm = dev_get_drvdata(dev);
++
++	return analogix_dp_suspend(container_of(drm, struct s5l_dp, s.drm)->adp);
++}
++
++static int s5l_dp_runtime_resume(struct device *dev)
++{
++	struct drm_device *drm = dev_get_drvdata(dev);
++
++	return analogix_dp_resume(container_of(drm, struct s5l_dp, s.drm)->adp);
++}
++
++static int s5l_dp_suspend(struct device *dev)
++{
++	return drm_mode_config_helper_suspend(dev_get_drvdata(dev));
++}
++
++static int s5l_dp_resume(struct device *dev)
++{
++	return drm_mode_config_helper_resume(dev_get_drvdata(dev));
++}
++
++static const struct dev_pm_ops s5l_dp_pm = {
++	SYSTEM_SLEEP_PM_OPS(s5l_dp_suspend, s5l_dp_resume)
++	RUNTIME_PM_OPS(s5l_dp_runtime_suspend, s5l_dp_runtime_resume, NULL)
++};
++
++static const struct of_device_id s5l_dp_match[] = {
++	{ .compatible = "apple,s5l8930x-dp" },
++	{ }
++};
++/* no device table: the module is loaded by hand */
++
++static struct platform_driver s5l_dp_platform_driver = {
++	.driver = {
++		.name = "s5l8930x-dp",
++		.of_match_table = s5l_dp_match,
++		.pm = pm_ptr(&s5l_dp_pm),
++	},
++	.probe = s5l_dp_probe,
++	.remove = s5l_dp_remove,
++};
++module_platform_driver(s5l_dp_platform_driver);
++
++MODULE_DESCRIPTION("Apple S5L8930X DisplayPort output");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/gpu/drm/tiny/s5l8930x.c b/drivers/gpu/drm/tiny/s5l8930x.c
+--- a/drivers/gpu/drm/tiny/s5l8930x.c
++++ b/drivers/gpu/drm/tiny/s5l8930x.c
+@@ -28,6 +28,8 @@
+ #include <drm/drm_simple_kms_helper.h>
+ #include <drm/drm_vblank.h>
+ 
++#include "s5l8930x.h"
++
+ #define PIPE_IRQ_ENABLE		0x1028
+ #define PIPE_IRQ_STATUS		0x102c	/* write to clear */
+ #define IRQ_VBLANK		BIT(0)
+@@ -41,16 +43,9 @@
+ #define UI0_STRIDE		0x4048
+ #define STRIDE_ENABLE		BIT(1)
+ 
+-struct s5l_drm {
+-	struct drm_device drm;
+-	struct drm_simple_display_pipe pipe;
++struct s5l_panel {
++	struct s5l_drm s;
+ 	struct drm_connector connector;
+-	void __iomem *base;
+-	/* what the next vertical blanking applies; under event_lock */
+-	struct drm_pending_vblank_event *event;
+-	u32 address, stride;
+-	bool pending;
+-	unsigned int settle;	/* frames without the layer's data, after enabling it */
+ };
+ 
+ /* 60.000 Hz, from the timing registers iBoot has set */
+@@ -125,6 +120,19 @@ static void s5l_set_buffer(struct s5l_drm *s, struct drm_plane_state *state)
+ 	spin_unlock_irqrestore(&s->drm.event_lock, flags);
+ }
+ 
++static enum drm_mode_status s5l_mode_valid(struct drm_simple_display_pipe *pipe,
++					   const struct drm_display_mode *mode)
++{
++	struct s5l_drm *s = to_s5l(pipe->crtc.dev);
++
++	if (s->max_clock && mode->clock > s->max_clock)
++		return MODE_CLOCK_HIGH;
++	if (mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN))
++		return MODE_NO_INTERLACE;
++	/* a line of pixels is a multiple of 64 bytes */
++	return mode->hdisplay & 15 ? MODE_BAD_HVALUE : MODE_OK;
++}
++
+ static int s5l_pipe_check(struct drm_simple_display_pipe *pipe, struct drm_plane_state *state,
+ 			  struct drm_crtc_state *crtc_state)
+ {
+@@ -139,19 +147,28 @@ static void s5l_pipe_enable(struct drm_simple_display_pipe *pipe, struct drm_crt
+ 	struct s5l_drm *s = to_s5l(pipe->crtc.dev);
+ 
+ 	s->settle = 2;
++	if (s->prepare)
++		s->prepare(s, &crtc_state->adjusted_mode);
+ 	drm_crtc_vblank_on(&pipe->crtc);
+ 	s5l_set_buffer(s, state);
+ 	writel(readl(s->base + PIPE_LAYERS) | LAYERS_UI0, s->base + PIPE_LAYERS);
+ }
+ 
++void s5l_pipe_stop(struct s5l_drm *s)
++{
++	writel(readl(s->base + PIPE_LAYERS) & ~LAYERS_UI0, s->base + PIPE_LAYERS);
++	/* the layer still reads its last buffer until the frame ends */
++	drm_crtc_wait_one_vblank(&s->pipe.crtc);
++}
++EXPORT_SYMBOL_GPL(s5l_pipe_stop);
++
+ static void s5l_pipe_disable(struct drm_simple_display_pipe *pipe)
+ {
+ 	struct s5l_drm *s = to_s5l(pipe->crtc.dev);
+ 	struct drm_crtc *crtc = &pipe->crtc;
+ 
+-	writel(readl(s->base + PIPE_LAYERS) & ~LAYERS_UI0, s->base + PIPE_LAYERS);
+-	/* the layer still reads its last buffer until the frame ends */
+-	drm_crtc_wait_one_vblank(crtc);
++	if (!s->prepare)
++		s5l_pipe_stop(s);
+ 	drm_crtc_vblank_off(crtc);
+ 	spin_lock_irq(&s->drm.event_lock);
+ 	if (crtc->state->event) {
+@@ -183,6 +200,7 @@ static void s5l_disable_vblank(struct drm_simple_display_pipe *pipe)
+ }
+ 
+ static const struct drm_simple_display_pipe_funcs s5l_pipe_funcs = {
++	.mode_valid = s5l_mode_valid,
+ 	.check = s5l_pipe_check,
+ 	.enable = s5l_pipe_enable,
+ 	.disable = s5l_pipe_disable,
+@@ -208,11 +226,12 @@ static const struct drm_connector_funcs s5l_connector_funcs = {
+ 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+ };
+ 
+-static const struct drm_mode_config_funcs s5l_mode_config_funcs = {
++const struct drm_mode_config_funcs s5l_mode_config_funcs = {
+ 	.fb_create = drm_gem_fb_create,
+ 	.atomic_check = drm_atomic_helper_check,
+ 	.atomic_commit = drm_atomic_helper_commit,
+ };
++EXPORT_SYMBOL_GPL(s5l_mode_config_funcs);
+ 
+ DEFINE_DRM_GEM_DMA_FOPS(s5l_fops);
+ 
+@@ -226,25 +245,47 @@ static const struct drm_driver s5l_driver = {
+ 	.major = 1,
+ };
+ 
+-static int s5l_probe(struct platform_device *pdev)
++/* INDEX: the pipe's registers and interrupt among those of PDEV */
++int s5l_pipe_setup(struct s5l_drm *s, struct platform_device *pdev, unsigned int index,
++		   struct drm_connector *connector)
+ {
+ 	static const u32 formats[] = { DRM_FORMAT_XRGB8888 };
+-	struct device *dev = &pdev->dev;
+-	struct drm_device *drm;
+-	struct s5l_drm *s;
++	struct drm_device *drm = &s->drm;
+ 	int irq, ret;
+ 
+-	s = devm_drm_dev_alloc(dev, &s5l_driver, struct s5l_drm, drm);
+-	if (IS_ERR(s))
+-		return PTR_ERR(s);
+-	drm = &s->drm;
+-	platform_set_drvdata(pdev, drm);
+-	s->base = devm_platform_ioremap_resource(pdev, 0);
++	s->base = devm_platform_ioremap_resource(pdev, index);
+ 	if (IS_ERR(s->base))
+ 		return PTR_ERR(s->base);
+-	irq = platform_get_irq(pdev, 0);
++	irq = platform_get_irq(pdev, index);
+ 	if (irq < 0)
+ 		return irq;
++	ret = drm_simple_display_pipe_init(drm, &s->pipe, &s5l_pipe_funcs, formats,
++					   ARRAY_SIZE(formats), NULL, connector);
++	if (ret)
++		return ret;
++	ret = drm_vblank_init(drm, 1);
++	if (ret)
++		return ret;
++
++	writel(UNDERRUN_BLACK, s->base + PIPE_UNDERRUN_COLOR);
++	writel(0, s->base + PIPE_IRQ_ENABLE);
++	writel(~0, s->base + PIPE_IRQ_STATUS);
++	return devm_request_irq(&pdev->dev, irq, s5l_irq, 0, dev_name(&pdev->dev), s);
++}
++EXPORT_SYMBOL_GPL(s5l_pipe_setup);
++
++static int s5l_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct drm_device *drm;
++	struct s5l_panel *p;
++	int ret;
++
++	p = devm_drm_dev_alloc(dev, &s5l_driver, struct s5l_panel, s.drm);
++	if (IS_ERR(p))
++		return PTR_ERR(p);
++	drm = &p->s.drm;
++	platform_set_drvdata(pdev, drm);
+ 
+ 	ret = drmm_mode_config_init(drm);
+ 	if (ret)
+@@ -256,26 +297,15 @@ static int s5l_probe(struct platform_device *pdev)
+ 	drm->mode_config.preferred_depth = 24;
+ 	drm->mode_config.funcs = &s5l_mode_config_funcs;
+ 
+-	ret = drm_connector_init(drm, &s->connector, &s5l_connector_funcs,
++	ret = drm_connector_init(drm, &p->connector, &s5l_connector_funcs,
+ 				 DRM_MODE_CONNECTOR_DSI);
+ 	if (ret)
+ 		return ret;
+-	drm_connector_helper_add(&s->connector, &s5l_connector_helpers);
+-	ret = drm_simple_display_pipe_init(drm, &s->pipe, &s5l_pipe_funcs, formats,
+-					   ARRAY_SIZE(formats), NULL, &s->connector);
+-	if (ret)
+-		return ret;
+-	ret = drm_vblank_init(drm, 1);
++	drm_connector_helper_add(&p->connector, &s5l_connector_helpers);
++	ret = s5l_pipe_setup(&p->s, pdev, 0, &p->connector);
+ 	if (ret)
+ 		return ret;
+ 	drm_mode_config_reset(drm);
+-
+-	writel(UNDERRUN_BLACK, s->base + PIPE_UNDERRUN_COLOR);
+-	writel(0, s->base + PIPE_IRQ_ENABLE);
+-	writel(~0, s->base + PIPE_IRQ_STATUS);
+-	ret = devm_request_irq(dev, irq, s5l_irq, 0, "s5l8930x-display", s);
+-	if (ret)
+-		return ret;
+ 	ret = drm_dev_register(drm, 0);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/gpu/drm/tiny/s5l8930x.h b/drivers/gpu/drm/tiny/s5l8930x.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/gpu/drm/tiny/s5l8930x.h
+@@ -0,0 +1,31 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _S5L8930X_H_
++#define _S5L8930X_H_
++
++#include <drm/drm_device.h>
++#include <drm/drm_simple_kms_helper.h>
++
++struct platform_device;
++
++/* one of the two display pipes, with its layer 0 */
++struct s5l_drm {
++	struct drm_device drm;
++	struct drm_simple_display_pipe pipe;
++	void __iomem *base;
++	/* for a pipe that the bootloader has not set up; its user stops it */
++	void (*prepare)(struct s5l_drm *s, const struct drm_display_mode *mode);
++	int max_clock;		/* kHz; 0: no limit */
++	/* what the next vertical blanking applies; under event_lock */
++	struct drm_pending_vblank_event *event;
++	u32 address, stride;
++	bool pending;
++	unsigned int settle;	/* frames without the layer's data, after enabling it */
++};
++
++extern const struct drm_mode_config_funcs s5l_mode_config_funcs;
++
++void s5l_pipe_stop(struct s5l_drm *s);
++int s5l_pipe_setup(struct s5l_drm *s, struct platform_device *pdev, unsigned int index,
++		   struct drm_connector *connector);
++
++#endif
+diff --git a/include/drm/bridge/analogix_dp.h b/include/drm/bridge/analogix_dp.h
+--- a/include/drm/bridge/analogix_dp.h
++++ b/include/drm/bridge/analogix_dp.h
+@@ -15,6 +15,7 @@ enum analogix_dp_devtype {
+ 	EXYNOS_DP,
+ 	RK3288_DP,
+ 	RK3399_EDP,
++	S5L8930X_DP,
+ };
+ 
+ static inline bool is_rockchip(enum analogix_dp_devtype type)
+@@ -31,6 +32,9 @@ struct analogix_dp_plat_data {
+ 
+ 	int (*power_on)(struct analogix_dp_plat_data *);
+ 	int (*power_off)(struct analogix_dp_plat_data *);
++	/* for a transmitter that makes the timing: the link is up; it goes down */
++	void (*video_start)(struct analogix_dp_plat_data *);
++	void (*video_stop)(struct analogix_dp_plat_data *);
+ 	int (*attach)(struct analogix_dp_plat_data *, struct drm_bridge *,
+ 		      struct drm_connector *);
+ 	int (*get_modes)(struct analogix_dp_plat_data *,
