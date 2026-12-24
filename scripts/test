@@ -146,7 +146,7 @@ echo "prebuilt: the iOS programs match their sources"
 # The package writer, on the prebuilt programs and stand-ins for Apple's files.
 apple="$out/apple"
 mkdir -p "$apple/usr/local/nerves-ipad1"
-for f in ibss.bin ibec.bin; do head -c 100 /dev/urandom > "$apple/usr/local/nerves-ipad1/$f"; done
+for f in ibss.bin ibec.bin vxd375_fw.bin; do head -c 100 /dev/urandom > "$apple/usr/local/nerves-ipad1/$f"; done
 python3 "$root/scripts/make-package.py" 9.9.9 "$root/ios/prebuilt" "$apple" "$out/test.deb" > /dev/null
 python3 - "$out/test.deb" <<'PY'
 import io, sys, tarfile
@@ -167,7 +167,8 @@ assert files["./usr/libexec/nerves-ipad1-helper"].mode == 0o4755
 assert files["./usr/local/nerves-ipad1/k48ap-hold"].mode == 0o755
 for path in ("./Applications/Nerves.app/Nerves", "./Applications/Nerves.app/Icon-72.png",
              "./usr/local/nerves-ipad1/nerves-partition", "./usr/local/nerves-ipad1/stub.bin",
-             "./usr/local/nerves-ipad1/ibss.bin", "./usr/local/nerves-ipad1/ibec.bin"):
+             "./usr/local/nerves-ipad1/ibss.bin", "./usr/local/nerves-ipad1/ibec.bin",
+             "./usr/local/nerves-ipad1/vxd375_fw.bin"):
     assert path in files, path
 print("package: the .deb has the expected structure, ownership and modes")
 PY

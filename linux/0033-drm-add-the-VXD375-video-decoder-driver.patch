@@ -1,0 +1,1869 @@
+Subject: [PATCH] drm: add the VXD375 video decoder driver
+
+The Apple A4's H.264 decoder, an Imagination MSVDX core 1.1.7. The register
+names follow Intel's psb and Cedarview drivers for the same family. The
+firmware is Apple's and is not part of this patch.
+---
+--- a/drivers/gpu/drm/Kconfig
++++ b/drivers/gpu/drm/Kconfig
+@@ -439,6 +439,8 @@
+ 
+ source "drivers/gpu/drm/powervr_sgx/Kconfig"
+ 
++source "drivers/gpu/drm/vxd375/Kconfig"
++
+ source "drivers/gpu/drm/tiny/Kconfig"
+ 
+ source "drivers/gpu/drm/pl111/Kconfig"
+--- a/drivers/gpu/drm/Makefile
++++ b/drivers/gpu/drm/Makefile
+@@ -220,3 +220,4 @@
+ obj-$(CONFIG_DRM_LOONGSON) += loongson/
+ obj-$(CONFIG_DRM_POWERVR) += imagination/
+ obj-$(CONFIG_DRM_POWERVR_SGX) += powervr_sgx/
++obj-$(CONFIG_DRM_VXD375) += vxd375/
+--- a/drivers/gpu/drm/vxd375/Kconfig
++++ b/drivers/gpu/drm/vxd375/Kconfig
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config DRM_VXD375
++	tristate "Imagination VXD375 video decoder (Apple A4)"
++	depends on DRM && OF && ARM
++	select DRM_GEM_DMA_HELPER
++	select FW_LOADER
++	help
++	  A DRM render node for the H.264 decoder of the Apple A4 (iPad 1).
++	  Userspace parses the stream; the kernel checks and runs the command
++	  streams it builds. The decoder needs Apple's firmware,
++	  apple/vxd375_fw.bin, which comes from the device's own iOS.
+--- a/drivers/gpu/drm/vxd375/Makefile
++++ b/drivers/gpu/drm/vxd375/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0-only
++vxd375-y := vxd375_drv.o vxd375_hw.o vxd375_stream.o
++obj-$(CONFIG_DRM_VXD375) += vxd375.o
+--- a/drivers/gpu/drm/vxd375/vxd375_drv.c
++++ b/drivers/gpu/drm/vxd375/vxd375_drv.c
+@@ -0,0 +1,713 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * DRM render node for the VXD375 video decoder of the Apple A4.
++ *
++ * Clients queue pictures as checked command streams; one worker feeds them to
++ * the decoder slice by slice, resets it after a failure, and powers it down
++ * when nothing has come for a while.
++ */
++
++#include <linux/completion.h>
++#include <linux/dma-mapping.h>
++#include <linux/firmware.h>
++#include <linux/interrupt.h>
++#include <linux/kref.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/wait.h>
++#include <linux/workqueue.h>
++
++#include <drm/drm_drv.h>
++#include <drm/drm_file.h>
++#include <drm/drm_gem.h>
++#include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_ioctl.h>
++#include <drm/drm_mm.h>
++#include <drm/drm_prime.h>
++
++#include <uapi/drm/vxd375_drm.h>
++
++#include "vxd375.h"
++
++#define VXD_FIRMWARE		"apple/vxd375_fw.bin"
++#define VXD_MAX_SLICES		64
++#define VXD_VLC_MAX_WORDS	1024
++#define VXD_MAX_JOBS		8		/* queued per client */
++#define VXD_SLICE_TIMEOUT	msecs_to_jiffies(200)
++#define VXD_IDLE_TIMEOUT	msecs_to_jiffies(1000)
++
++#define VXD_SLICE_FLAGS		(DRM_VXD375_SLICE_FIRST | DRM_VXD375_SLICE_MBAFF | \
++				 DRM_VXD375_SLICE_LAST | DRM_VXD375_SLICE_DEBLOCK | \
++				 DRM_VXD375_SLICE_VLD)
++
++struct vxd_drm {
++	struct drm_device drm;
++	struct vxd_device hw;
++
++	struct mutex fw_lock;
++	const struct firmware *fw;
++
++	struct workqueue_struct *wq;	/* ordered: jobs, then power down */
++	struct delayed_work idle;
++
++	struct completion slice_done;
++	u32 fence;			/* of the slice in flight */
++	bool failed;
++	atomic_t contexts;
++};
++
++struct vxd_client {
++	struct kref ref;
++	struct vxd_drm *vxd;
++	struct vxd_vm vm;
++	struct mutex lock;		/* mm, maps */
++	struct drm_mm mm;
++	struct list_head maps;
++	u32 context;			/* number of the client for the firmware */
++	void *state;			/* what the firmware saves between slices */
++	dma_addr_t state_dma;
++	bool closing;
++
++	spinlock_t job_lock;		/* below */
++	wait_queue_head_t wait;
++	u32 submitted, done;
++	u32 failed;			/* bit n: job done - n */
++	struct mutex submit_lock;	/* keeps seqno and queue order the same */
++};
++
++struct vxd_mapping {
++	struct list_head node;
++	struct drm_gem_object *obj;
++	struct drm_mm_node va;
++	unsigned int handles;
++};
++
++struct vxd_job {
++	struct work_struct work;
++	struct vxd_client *client;
++	u32 seqno;
++	u32 count;
++	struct vxd_slice slices[] __counted_by(count);
++};
++
++static struct vxd_drm *to_vxd(struct drm_device *drm)
++{
++	return container_of(drm, struct vxd_drm, drm);
++}
++
++static void vxd_client_free(struct kref *ref)
++{
++	kfree(container_of(ref, struct vxd_client, ref));
++}
++
++/* Interrupt side */
++
++static void vxd_message(struct vxd_device *hw, const struct vxd_msg *msg)
++{
++	struct vxd_drm *vxd = container_of(hw, struct vxd_drm, hw);
++	u32 id = (msg->w[0] >> 8) & 0xff;
++
++	switch (id) {
++	case VXD_MSG_CMD_COMPLETED:
++		if (msg->words < 2 || msg->w[1] != vxd->fence)
++			return;
++		break;
++	case VXD_MSG_CMD_FAILED:
++	case VXD_MSG_CMD_UNSUPPORTED:
++	case VXD_MSG_CMD_HW_PANIC:
++		dev_warn_ratelimited(hw->dev, "decoder reports %#x: %#x %#x\n", id,
++				     msg->words > 1 ? msg->w[1] : 0,
++				     msg->words > 2 ? msg->w[2] : 0);
++		vxd->failed = true;
++		break;
++	default:
++		return;
++	}
++	complete(&vxd->slice_done);
++}
++
++static void vxd_fault(struct vxd_device *hw, u32 status, u32 addr)
++{
++	struct vxd_drm *vxd = container_of(hw, struct vxd_drm, hw);
++
++	dev_warn_ratelimited(hw->dev, "decoder %s at %#lx (status %#x)\n",
++			     addr & 1 ? "hit an unmapped page" : "broke a page's protection",
++			     addr & MSVDX_MMU_FAULT_ADDR, status);
++	vxd->failed = true;
++	complete(&vxd->slice_done);
++}
++
++/* Jobs */
++
++static int vxd_run_slice(struct vxd_drm *vxd, struct vxd_client *client,
++			 const struct vxd_slice *slice)
++{
++	int err;
++
++	reinit_completion(&vxd->slice_done);
++	vxd->failed = false;
++	vxd->fence++;
++	err = vxd_hw_slice(&vxd->hw, &client->vm, slice, client->context, vxd->fence);
++	if (err)
++		return err;
++	if (!wait_for_completion_timeout(&vxd->slice_done, VXD_SLICE_TIMEOUT)) {
++		vxd_hw_dump(&vxd->hw, "no answer to a slice");
++		return -ETIMEDOUT;
++	}
++	return vxd->failed ? -EIO : 0;
++}
++
++static void vxd_job_free(struct vxd_job *job)
++{
++	u32 i;
++
++	for (i = 0; i < job->count; i++)
++		kfree(job->slices[i].stream);
++	kref_put(&job->client->ref, vxd_client_free);
++	kfree(job);
++}
++
++static void vxd_job_work(struct work_struct *work)
++{
++	struct vxd_job *job = container_of(work, struct vxd_job, work);
++	struct vxd_client *client = job->client;
++	struct vxd_drm *vxd = client->vxd;
++	int err = 0;
++	u32 i;
++
++	if (READ_ONCE(client->closing))
++		err = -ECANCELED;
++	else if (!vxd->hw.running)
++		err = vxd_hw_start(&vxd->hw);
++	for (i = 0; i < job->count && !err; i++)
++		err = vxd_run_slice(vxd, client, &job->slices[i]);
++	if (err && vxd->hw.running && i)
++		vxd_hw_stop(&vxd->hw);	/* the next job starts afresh */
++
++	spin_lock(&client->job_lock);
++	client->failed = client->failed << 1 | !!err;
++	client->done = job->seqno;
++	spin_unlock(&client->job_lock);
++	wake_up_all(&client->wait);
++	vxd_job_free(job);
++	mod_delayed_work(vxd->wq, &vxd->idle, VXD_IDLE_TIMEOUT);
++}
++
++static void vxd_idle_work(struct work_struct *work)
++{
++	vxd_hw_stop(&container_of(work, struct vxd_drm, idle.work)->hw);
++}
++
++static bool vxd_reached(struct vxd_client *client, u32 seqno)
++{
++	return (s32)(READ_ONCE(client->done) - seqno) >= 0;
++}
++
++static void vxd_client_idle(struct vxd_client *client)
++{
++	wait_event(client->wait, vxd_reached(client, READ_ONCE(client->submitted)));
++}
++
++/* Buffers: every handle holds the buffer mapped in its client's space */
++
++static struct vxd_mapping *vxd_mapping_find(struct vxd_client *client, struct drm_gem_object *obj)
++{
++	struct vxd_mapping *map;
++
++	list_for_each_entry(map, &client->maps, node)
++		if (map->obj == obj)
++			return map;
++	return NULL;
++}
++
++static int vxd_gem_open(struct drm_gem_object *obj, struct drm_file *file)
++{
++	struct drm_gem_dma_object *dma = to_drm_gem_dma_obj(obj);
++	struct vxd_client *client = file->driver_priv;
++	struct vxd_mapping *map;
++	int err = 0;
++
++	mutex_lock(&client->lock);
++	map = vxd_mapping_find(client, obj);
++	if (map) {
++		map->handles++;
++		goto out;
++	}
++	err = -ENOMEM;
++	map = kzalloc(sizeof(*map), GFP_KERNEL);
++	if (!map)
++		goto out;
++	/* a page between buffers catches overruns */
++	err = drm_mm_insert_node(&client->mm, &map->va, obj->size + SZ_4K);
++	if (!err) {
++		err = vxd_vm_map(&client->vm, map->va.start, dma->dma_addr, obj->size, 0);
++		if (err)
++			drm_mm_remove_node(&map->va);
++	}
++	if (err) {
++		kfree(map);
++		goto out;
++	}
++	map->obj = obj;
++	map->handles = 1;
++	list_add(&map->node, &client->maps);
++out:
++	mutex_unlock(&client->lock);
++	return err;
++}
++
++static void vxd_mapping_drop(struct vxd_client *client, struct vxd_mapping *map)
++{
++	vxd_vm_unmap(&client->vm, map->va.start, map->obj->size);
++	drm_mm_remove_node(&map->va);
++	list_del(&map->node);
++	kfree(map);
++}
++
++static void vxd_gem_close(struct drm_gem_object *obj, struct drm_file *file)
++{
++	struct vxd_client *client = file->driver_priv;
++	struct vxd_mapping *map;
++
++	/* no job may be queued between the wait and the unmapping */
++	mutex_lock(&client->submit_lock);
++	vxd_client_idle(client);
++	mutex_lock(&client->lock);
++	map = vxd_mapping_find(client, obj);
++	if (map && !--map->handles)
++		vxd_mapping_drop(client, map);
++	mutex_unlock(&client->lock);
++	mutex_unlock(&client->submit_lock);
++}
++
++static const struct drm_gem_object_funcs vxd_gem_funcs = {
++	.open = vxd_gem_open,
++	.close = vxd_gem_close,
++	.free = drm_gem_dma_object_free,
++	.print_info = drm_gem_dma_object_print_info,
++	.get_sg_table = drm_gem_dma_object_get_sg_table,
++	.vmap = drm_gem_dma_object_vmap,
++	.mmap = drm_gem_dma_object_mmap,
++	.vm_ops = &drm_gem_dma_vm_ops,
++};
++
++static struct drm_gem_object *vxd_gem_new(struct drm_device *drm, size_t size)
++{
++	struct drm_gem_dma_object *dma = kzalloc(sizeof(*dma), GFP_KERNEL);
++
++	if (!dma)
++		return ERR_PTR(-ENOMEM);
++	dma->base.funcs = &vxd_gem_funcs;
++	return &dma->base;
++}
++
++static int vxd_gem_address(struct vxd_client *client, struct drm_gem_object *obj, u32 *address)
++{
++	struct vxd_mapping *map;
++
++	mutex_lock(&client->lock);
++	map = vxd_mapping_find(client, obj);
++	if (map)
++		*address = map->va.start;
++	mutex_unlock(&client->lock);
++	return map ? 0 : -ENOENT;
++}
++
++static int vxd_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file)
++{
++	struct drm_vxd375_gem_create *args = data;
++	struct vxd_client *client = file->driver_priv;
++	struct drm_gem_dma_object *dma;
++	int err;
++
++	if (args->flags || !args->size || args->size > VXD_VA_END - VXD_VA_USER)
++		return -EINVAL;
++	dma = drm_gem_dma_create(drm, args->size);
++	if (IS_ERR(dma))
++		return PTR_ERR(dma);
++	err = drm_gem_handle_create(file, &dma->base, &args->handle);
++	if (!err)
++		err = vxd_gem_address(client, &dma->base, &args->address);
++	args->size = dma->base.size;
++	args->mmap_offset = drm_vma_node_offset_addr(&dma->base.vma_node);
++	drm_gem_object_put(&dma->base);
++	return err;
++}
++
++static int vxd_ioctl_gem_info(struct drm_device *drm, void *data, struct drm_file *file)
++{
++	struct drm_vxd375_gem_info *args = data;
++	struct drm_gem_object *obj = drm_gem_object_lookup(file, args->handle);
++	int err;
++
++	if (!obj)
++		return -ENOENT;
++	err = vxd_gem_address(file->driver_priv, obj, &args->address);
++	args->size = obj->size;
++	args->pad = 0;
++	args->mmap_offset = obj->import_attach ? 0 : drm_vma_node_offset_addr(&obj->vma_node);
++	drm_gem_object_put(obj);
++	return err;
++}
++
++/* Submission */
++
++/* Catches mistakes early; the page tables are what protects memory. */
++static bool vxd_user_range(u32 addr, u32 size)
++{
++	return addr >= VXD_VA_USER && addr < VXD_VA_END && size <= VXD_VA_END - addr;
++}
++
++static int vxd_copy_slice(struct vxd_slice *slice, const struct drm_vxd375_submit *args,
++			  const struct drm_vxd375_slice __user *user)
++{
++	struct drm_vxd375_slice in;
++	u32 *stream;
++
++	if (copy_from_user(&in, user, sizeof(in)))
++		return -EFAULT;
++	if (!in.stream_words || in.stream_words > VXD_STREAM_MAX_WORDS ||
++	    in.flags & ~VXD_SLICE_FLAGS || !in.bitstream_size ||
++	    in.bitstream_size > VXD_BITSTREAM_MAX ||
++	    !vxd_user_range(in.bitstream, in.bitstream_size))
++		return -EINVAL;
++	stream = memdup_array_user(u64_to_user_ptr(in.stream), in.stream_words, sizeof(u32));
++	if (IS_ERR(stream))
++		return PTR_ERR(stream);
++	slice->stream = stream;
++	slice->stream_words = in.stream_words;
++	slice->bitstream = in.bitstream;
++	slice->bitstream_size = in.bitstream_size;
++	slice->vlc_table = args->vlc_table;
++	slice->vlc_words = args->vlc_words;
++	slice->operating_mode = in.operating_mode;
++	slice->mbs = in.first_mb | in.last_mb << 16;
++	slice->flags = in.flags;
++	return vxd_stream_check(stream, in.stream_words, in.bitstream_size);
++}
++
++static int vxd_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
++{
++	const struct drm_vxd375_slice __user *user;
++	struct vxd_client *client = file->driver_priv;
++	struct vxd_drm *vxd = to_vxd(drm);
++	struct drm_vxd375_submit *args = data;
++	struct vxd_job *job;
++	int err = 0;
++	u32 i;
++
++	if (args->flags || args->pad || !args->slice_count || args->slice_count > VXD_MAX_SLICES ||
++	    args->vlc_table & 15 || !args->vlc_words || args->vlc_words > VXD_VLC_MAX_WORDS ||
++	    !vxd_user_range(args->vlc_table, args->vlc_words * 2))
++		return -EINVAL;
++	job = kzalloc(struct_size(job, slices, args->slice_count), GFP_KERNEL);
++	if (!job)
++		return -ENOMEM;
++	INIT_WORK(&job->work, vxd_job_work);
++	job->count = args->slice_count;
++	job->client = client;
++	kref_get(&client->ref);
++	user = u64_to_user_ptr(args->slices);
++	for (i = 0; i < job->count && !err; i++)
++		err = vxd_copy_slice(&job->slices[i], args, user + i);
++	if (err)
++		goto fail;
++
++	err = mutex_lock_interruptible(&client->submit_lock);
++	if (err)
++		goto fail;
++	err = wait_event_interruptible(client->wait,
++		vxd_reached(client, client->submitted + 1 - VXD_MAX_JOBS));
++	if (!err) {
++		job->seqno = client->submitted + 1;
++		WRITE_ONCE(client->submitted, job->seqno);
++		args->seqno = job->seqno;
++		queue_work(vxd->wq, &job->work);
++	}
++	mutex_unlock(&client->submit_lock);
++	if (!err)
++		return 0;
++fail:
++	vxd_job_free(job);
++	return err;
++}
++
++static int vxd_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file)
++{
++	struct vxd_client *client = file->driver_priv;
++	struct drm_vxd375_wait *args = data;
++	long left;
++	u32 age;
++
++	if ((s32)(READ_ONCE(client->submitted) - args->seqno) < 0 || args->timeout_ns < 0)
++		return -EINVAL;
++	left = wait_event_interruptible_timeout(client->wait, vxd_reached(client, args->seqno),
++						nsecs_to_jiffies(args->timeout_ns));
++	if (left < 0)
++		return left;
++	if (!left)
++		return -ETIMEDOUT;
++	spin_lock(&client->job_lock);
++	age = client->done - args->seqno;
++	args->status = age < 32 && client->failed & BIT(age) ? DRM_VXD375_JOB_FAILED : 0;
++	spin_unlock(&client->job_lock);
++	return 0;
++}
++
++/* Clients */
++
++static int vxd_get_firmware(struct vxd_drm *vxd)
++{
++	const struct firmware *fw;
++	const __le32 *w;
++	int err = 0;
++
++	mutex_lock(&vxd->fw_lock);
++	if (vxd->fw)
++		goto out;
++	err = request_firmware(&fw, VXD_FIRMWARE, vxd->hw.dev);
++	if (err)
++		goto out;
++	w = (const __le32 *)fw->data;
++	if (fw->size < 16 || le32_to_cpu(w[0]) != 2 ||
++	    le32_to_cpu(w[1]) > SZ_4K || le32_to_cpu(w[2]) > SZ_4K ||
++	    fw->size != 16 + 4 * (le32_to_cpu(w[1]) + le32_to_cpu(w[2]))) {
++		dev_err(vxd->hw.dev, "%s is not a decoder firmware\n", VXD_FIRMWARE);
++		release_firmware(fw);
++		err = -EINVAL;
++		goto out;
++	}
++	vxd->hw.fw_code = (const u32 *)&w[4];
++	vxd->hw.fw_code_words = le32_to_cpu(w[1]);
++	vxd->hw.fw_data = vxd->hw.fw_code + vxd->hw.fw_code_words;
++	vxd->hw.fw_data_words = le32_to_cpu(w[2]);
++	vxd->hw.fw_data_addr = le32_to_cpu(w[3]);
++	vxd->fw = fw;
++out:
++	mutex_unlock(&vxd->fw_lock);
++	return err;
++}
++
++static int vxd_open(struct drm_device *drm, struct drm_file *file)
++{
++	struct vxd_drm *vxd = to_vxd(drm);
++	struct vxd_client *client;
++	int err;
++
++	err = vxd_get_firmware(vxd);
++	if (err)
++		return err;
++	client = kzalloc(sizeof(*client), GFP_KERNEL);
++	if (!client)
++		return -ENOMEM;
++	err = vxd_vm_init(&vxd->hw, &client->vm);
++	if (err)
++		goto err_client;
++	err = -ENOMEM;
++	client->state = dma_alloc_coherent(vxd->hw.dev, SZ_4K, &client->state_dma, GFP_KERNEL);
++	if (!client->state)
++		goto err_vm;
++	err = vxd_vm_map(&client->vm, VXD_VA_CONTEXT, client->state_dma, SZ_4K, 0);
++	if (err)
++		goto err_state;
++	kref_init(&client->ref);
++	client->vxd = vxd;
++	mutex_init(&client->lock);
++	mutex_init(&client->submit_lock);
++	spin_lock_init(&client->job_lock);
++	init_waitqueue_head(&client->wait);
++	INIT_LIST_HEAD(&client->maps);
++	drm_mm_init(&client->mm, VXD_VA_USER, VXD_VA_END - VXD_VA_USER);
++	client->context = 0xdd000000 | (atomic_inc_return(&vxd->contexts) & 0xffffff);
++	file->driver_priv = client;
++	return 0;
++
++err_state:
++	dma_free_coherent(vxd->hw.dev, SZ_4K, client->state, client->state_dma);
++err_vm:
++	vxd_vm_fini(&client->vm);
++err_client:
++	kfree(client);
++	return err;
++}
++
++/* The DRM core has closed every handle, and with them waited for the jobs. */
++static void vxd_postclose(struct drm_device *drm, struct drm_file *file)
++{
++	struct vxd_client *client = file->driver_priv;
++
++	WRITE_ONCE(client->closing, true);
++	vxd_client_idle(client);
++	/* the worker may still look at the client it has just finished with */
++	flush_workqueue(client->vxd->wq);
++	drm_mm_takedown(&client->mm);
++	/* the decoder must not keep this page directory */
++	if (READ_ONCE(client->vxd->hw.vm) == &client->vm) {
++		mod_delayed_work(client->vxd->wq, &client->vxd->idle, 0);
++		flush_delayed_work(&client->vxd->idle);
++	}
++	dma_free_coherent(client->vxd->hw.dev, SZ_4K, client->state, client->state_dma);
++	vxd_vm_fini(&client->vm);
++	kref_put(&client->ref, vxd_client_free);
++}
++
++static const struct drm_ioctl_desc vxd_ioctls[] = {
++	DRM_IOCTL_DEF_DRV(VXD375_GEM_CREATE, vxd_ioctl_gem_create, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(VXD375_GEM_INFO, vxd_ioctl_gem_info, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(VXD375_SUBMIT, vxd_ioctl_submit, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(VXD375_WAIT, vxd_ioctl_wait, DRM_RENDER_ALLOW),
++};
++
++DEFINE_DRM_GEM_DMA_FOPS(vxd_fops);
++
++static const struct drm_driver vxd_drm_driver = {
++	.driver_features = DRIVER_GEM | DRIVER_RENDER,
++	.open = vxd_open,
++	.postclose = vxd_postclose,
++	.gem_create_object = vxd_gem_new,
++	.gem_prime_import_sg_table = drm_gem_dma_prime_import_sg_table,
++	.ioctls = vxd_ioctls,
++	.num_ioctls = ARRAY_SIZE(vxd_ioctls),
++	.fops = &vxd_fops,
++	.name = "vxd375",
++	.desc = "Imagination VXD375 video decoder",
++	.date = "20261224",
++	.major = 1,
++	.minor = 0,
++};
++
++static void __iomem *vxd_map_gate(struct platform_device *pdev, unsigned int index)
++{
++	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, index);
++
++	return res ? devm_ioremap(&pdev->dev, res->start, resource_size(res)) : NULL;
++}
++
++/*
++ * The GPU's driver switches the power zone off and on while it probes, which
++ * the decoder must not see, so the GPU goes first.
++ */
++static bool vxd_gpu_pending(void)
++{
++	struct platform_device *gpu;
++	struct device_node *node;
++	bool pending = false;
++
++	if (!IS_ENABLED(CONFIG_DRM_POWERVR_SGX))
++		return false;
++	node = of_find_compatible_node(NULL, NULL, "apple,s5l8930-sgx");
++	if (node && of_device_is_available(node)) {
++		gpu = of_find_device_by_node(node);
++		pending = !gpu || !device_is_bound(&gpu->dev);
++		if (gpu)
++			put_device(&gpu->dev);
++	}
++	of_node_put(node);
++	return pending;
++}
++
++static int vxd_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct vxd_drm *vxd;
++	int err;
++
++	if (vxd_gpu_pending())
++		return dev_err_probe(dev, -EPROBE_DEFER, "waiting for the GPU's driver\n");
++
++	vxd = devm_drm_dev_alloc(dev, &vxd_drm_driver, struct vxd_drm, drm);
++	if (IS_ERR(vxd))
++		return PTR_ERR(vxd);
++	platform_set_drvdata(pdev, vxd);
++	vxd->hw.dev = dev;
++	vxd->hw.message = vxd_message;
++	vxd->hw.fault = vxd_fault;
++	mutex_init(&vxd->fw_lock);
++	init_completion(&vxd->slice_done);
++	INIT_DELAYED_WORK(&vxd->idle, vxd_idle_work);
++
++	vxd->hw.regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(vxd->hw.regs))
++		return PTR_ERR(vxd->hw.regs);
++	/* mapped without claiming them: the GPU driver uses the zone's word too */
++	vxd->hw.zone = vxd_map_gate(pdev, 1);
++	vxd->hw.gate = vxd_map_gate(pdev, 2);
++	if (!vxd->hw.zone || !vxd->hw.gate)
++		return -ENOMEM;
++	vxd->hw.irq = platform_get_irq(pdev, 0);
++	if (vxd->hw.irq < 0)
++		return vxd->hw.irq;
++	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (err)
++		return err;
++	dma_set_max_seg_size(dev, UINT_MAX);
++
++	vxd->wq = alloc_ordered_workqueue("vxd375", WQ_HIGHPRI);
++	if (!vxd->wq)
++		return -ENOMEM;
++	err = vxd_hw_init(&vxd->hw);
++	if (err)
++		goto err_wq;
++	err = request_irq(vxd->hw.irq, vxd_hw_irq, 0, "vxd375", &vxd->hw);
++	if (err)
++		goto err_hw;
++	err = drm_dev_register(&vxd->drm, 0);
++	if (err)
++		goto err_irq;
++	return 0;
++
++err_irq:
++	free_irq(vxd->hw.irq, &vxd->hw);
++err_hw:
++	vxd_hw_fini(&vxd->hw);
++err_wq:
++	destroy_workqueue(vxd->wq);
++	return err;
++}
++
++static void vxd_shutdown(struct platform_device *pdev)
++{
++	struct vxd_drm *vxd = platform_get_drvdata(pdev);
++
++	drm_dev_unplug(&vxd->drm);
++	flush_workqueue(vxd->wq);
++	cancel_delayed_work_sync(&vxd->idle);
++	vxd_hw_stop(&vxd->hw);
++}
++
++/* The module cannot go while a client has the node open. */
++static void vxd_remove(struct platform_device *pdev)
++{
++	struct vxd_drm *vxd = platform_get_drvdata(pdev);
++
++	vxd_shutdown(pdev);
++	free_irq(vxd->hw.irq, &vxd->hw);
++	vxd_hw_fini(&vxd->hw);
++	destroy_workqueue(vxd->wq);
++	release_firmware(vxd->fw);
++}
++
++static const struct of_device_id vxd_of_match[] = {
++	{ .compatible = "apple,s5l8930-vxd375" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, vxd_of_match);
++
++static struct platform_driver vxd_platform_driver = {
++	.probe = vxd_probe,
++	.remove = vxd_remove,
++	.shutdown = vxd_shutdown,
++	.driver = {
++		.name = "vxd375",
++		.of_match_table = vxd_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++module_platform_driver(vxd_platform_driver);
++
++MODULE_DESCRIPTION("Imagination VXD375 video decoder (Apple A4)");
++MODULE_LICENSE("GPL");
++MODULE_FIRMWARE(VXD_FIRMWARE);
+--- a/drivers/gpu/drm/vxd375/vxd375.h
++++ b/drivers/gpu/drm/vxd375/vxd375.h
+@@ -0,0 +1,131 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef VXD375_H
++#define VXD375_H
++
++#include <linux/completion.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/mutex.h>
++#include <linux/sizes.h>
++#include <linux/spinlock.h>
++#include <linux/types.h>
++
++#include "vxd375_regs.h"
++
++/*
++ * Device addresses. Clients' buffers lie between VXD_VA_USER and VXD_VA_END. The
++ * table at VXD_VA_DRIVER is the driver's and the same in every page directory;
++ * the next one holds the client's saved state. Both are so far above that no
++ * picture that starts in a client's range reaches them. Nothing is mapped at 0.
++ */
++#define VXD_VA_USER		0x00400000
++#define VXD_VA_END		0x10000000
++#define VXD_VA_DRIVER		0x20000000
++#define VXD_VA_RENDEC_A		(VXD_VA_DRIVER + SZ_1M)
++#define VXD_RENDEC_A_SIZE	SZ_1M
++#define VXD_VA_RENDEC_B		(VXD_VA_DRIVER + SZ_2M)
++#define VXD_RENDEC_B_SIZE	SZ_256K
++#define VXD_VA_CMD		(VXD_VA_DRIVER + 3 * SZ_1M)	/* command stream, then DMA records */
++#define VXD_VA_RECORDS		(VXD_VA_CMD + SZ_4K)
++#define VXD_CMD_SIZE		SZ_8K
++#define VXD_STREAM_MAX_WORDS	1023	/* the message has 12 bits for the bytes */
++#define VXD_BITSTREAM_MAX	SZ_4M
++#define VXD_VA_CONTEXT		(VXD_VA_DRIVER + SZ_4M)
++#define VXD_VM_TABLES		((VXD_VA_CONTEXT >> 22) + 1)
++
++/* DMA records at VXD_VA_RECORDS; the bitstream may need several */
++#define VXD_RECORD_SIZE		32
++enum {
++	VXD_RECORD_STREAM,
++	VXD_RECORD_SAVE,
++	VXD_RECORD_RESTORE,
++	VXD_RECORD_VLC,
++	VXD_RECORD_BITSTREAM,
++};
++#define VXD_CONTEXT_SIZE	1088	/* what the firmware saves between slices */
++
++#define VXD_MSG_MAX_WORDS	64
++
++struct vxd_msg {
++	u32 words;
++	u32 w[VXD_MSG_MAX_WORDS];
++};
++
++/* An address space: a page directory and the page tables of client buffers */
++struct vxd_vm {
++	struct vxd_device *vxd;
++	u32 *pd;
++	dma_addr_t pd_dma;
++	u32 *pt[VXD_VM_TABLES];
++	dma_addr_t pt_dma[VXD_VM_TABLES];
++	bool dirty;		/* the decoder may hold stale translations */
++};
++
++/* A checked slice, ready for the MTX */
++struct vxd_slice {
++	u32 *stream;
++	u32 stream_words;
++	u32 bitstream, bitstream_size;
++	u32 vlc_table, vlc_words;
++	u32 operating_mode, mbs, flags;
++};
++
++struct vxd_pages {
++	struct page **pages;
++	dma_addr_t *dma;
++	unsigned int count;
++};
++
++struct vxd_device {
++	struct device *dev;
++	void __iomem *regs;
++	void __iomem *zone;	/* PMGR gate of the power zone shared with the GPU */
++	void __iomem *gate;	/* PMGR gate of the decoder */
++	int irq;
++	bool running;
++
++	const u32 *fw_code, *fw_data;
++	u32 fw_code_words, fw_data_words, fw_data_addr;
++
++	struct vxd_vm *vm;	/* the space of the last slice */
++	struct vxd_vm kvm;	/* its table at VXD_VA_DRIVER is in every space */
++	struct vxd_pages rendec_a, rendec_b;
++	u32 *cmd;
++	dma_addr_t cmd_dma;
++
++	spinlock_t lock;	/* rings and interrupt state */
++	u32 to_mtx, to_mtx_words;
++	u32 to_host, to_host_words;
++	u32 fault_status, fault_addr;
++	void (*message)(struct vxd_device *vxd, const struct vxd_msg *msg);
++	void (*fault)(struct vxd_device *vxd, u32 status, u32 addr);
++};
++
++static inline u32 vxd_read(struct vxd_device *vxd, u32 reg)
++{
++	return readl(vxd->regs + reg);
++}
++
++static inline void vxd_write(struct vxd_device *vxd, u32 reg, u32 val)
++{
++	writel(val, vxd->regs + reg);
++}
++
++int vxd_hw_init(struct vxd_device *vxd);
++void vxd_hw_fini(struct vxd_device *vxd);
++int vxd_hw_start(struct vxd_device *vxd);
++void vxd_hw_stop(struct vxd_device *vxd);
++int vxd_hw_slice(struct vxd_device *vxd, struct vxd_vm *vm, const struct vxd_slice *s,
++		 u32 context, u32 fence);
++int vxd_hw_send(struct vxd_device *vxd, const u32 *msg);
++void vxd_hw_dump(struct vxd_device *vxd, const char *why);
++irqreturn_t vxd_hw_irq(int irq, void *data);
++
++int vxd_stream_check(u32 *w, u32 n, u32 bitstream_size);
++
++int vxd_vm_init(struct vxd_device *vxd, struct vxd_vm *vm);
++void vxd_vm_fini(struct vxd_vm *vm);
++int vxd_vm_map(struct vxd_vm *vm, u32 va, dma_addr_t dma, size_t size, u32 prot);
++void vxd_vm_unmap(struct vxd_vm *vm, u32 va, size_t size);
++
++#endif
+--- a/drivers/gpu/drm/vxd375/vxd375_hw.c
++++ b/drivers/gpu/drm/vxd375/vxd375_hw.c
+@@ -0,0 +1,555 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Imagination VXD375 video decoder of the Apple A4: power, address translation,
++ * firmware start and the message rings.
++ *
++ * Register use follows Intel's psb and cedarview drivers (Copyright (c) 2007
++ * Intel Corporation, Copyright (c) Imagination Technologies Limited).
++ */
++
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/iopoll.h>
++#include <linux/slab.h>
++
++#include "vxd375.h"
++
++#define MTX_CODE_BASE	0x80900000
++#define MTX_DATA_BASE	0x82880000
++#define MTX_RAM_SIZE	SZ_16K
++
++/*
++ * PMGR gate words: the low nibble requests a state, bits 7:4 show it. Without
++ * the zone every read of the decoder returns 0x0badadd.
++ */
++static int vxd_gate(struct vxd_device *vxd, void __iomem *gate, bool on, bool reset)
++{
++	u32 v;
++
++	if (reset) {
++		writel(readl(gate) | BIT(31), gate);
++		udelay(25);
++		writel(readl(gate) & ~BIT(31), gate);
++	}
++	writel(on ? readl(gate) | 0xf : readl(gate) & ~0xfu, gate);
++	return readl_poll_timeout(gate, v, ((v ^ (v >> 4)) & 0xf) == 0, 10, 100000);
++}
++
++static int vxd_poll(struct vxd_device *vxd, u32 reg, u32 mask, u32 want)
++{
++	u32 v;
++	int err = readl_poll_timeout_atomic(vxd->regs + reg, v, (v & mask) == want, 1, 10000);
++
++	if (err)
++		dev_err(vxd->dev, "register %#x: %#x, wanted %#x in %#x\n", reg, v, want, mask);
++	return err;
++}
++
++/* Address spaces */
++
++static int vxd_vm_table(struct vxd_vm *vm, u32 index)
++{
++	if (vm->pt[index])
++		return 0;
++	vm->pt[index] = dma_alloc_coherent(vm->vxd->dev, SZ_4K, &vm->pt_dma[index], GFP_KERNEL);
++	if (!vm->pt[index])
++		return -ENOMEM;
++	vm->pd[index] = vm->pt_dma[index] | VXD_PTE_VALID;
++	return 0;
++}
++
++int vxd_vm_map(struct vxd_vm *vm, u32 va, dma_addr_t dma, size_t size, u32 prot)
++{
++	size_t done;
++
++	for (done = 0; done < size; done += SZ_4K) {
++		int err = vxd_vm_table(vm, (va + done) >> 22);
++
++		if (err) {
++			vxd_vm_unmap(vm, va, done);
++			return err;
++		}
++		vm->pt[(va + done) >> 22][((va + done) >> 12) & 0x3ff] =
++			(dma + done) | prot | VXD_PTE_VALID;
++	}
++	WRITE_ONCE(vm->dirty, true);
++	return 0;
++}
++
++void vxd_vm_unmap(struct vxd_vm *vm, u32 va, size_t size)
++{
++	size_t done;
++
++	for (done = 0; done < size; done += SZ_4K)
++		vm->pt[(va + done) >> 22][((va + done) >> 12) & 0x3ff] = 0;
++	WRITE_ONCE(vm->dirty, true);
++}
++
++/* The driver's own space owns the driver's table; the others borrow it. */
++int vxd_vm_init(struct vxd_device *vxd, struct vxd_vm *vm)
++{
++	vm->vxd = vxd;
++	vm->pd = dma_alloc_coherent(vxd->dev, SZ_4K, &vm->pd_dma, GFP_KERNEL);
++	if (!vm->pd)
++		return -ENOMEM;
++	if (vm != &vxd->kvm)
++		vm->pd[VXD_VA_DRIVER >> 22] = vxd->kvm.pd[VXD_VA_DRIVER >> 22];
++	vm->dirty = true;
++	return 0;
++}
++
++void vxd_vm_fini(struct vxd_vm *vm)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(vm->pt); i++)
++		if (vm->pt[i])
++			dma_free_coherent(vm->vxd->dev, SZ_4K, vm->pt[i], vm->pt_dma[i]);
++	if (vm->pd)
++		dma_free_coherent(vm->vxd->dev, SZ_4K, vm->pd, vm->pd_dma);
++	memset(vm, 0, sizeof(*vm));
++}
++
++/* Memory that only the decoder touches */
++
++static void vxd_pages_free(struct vxd_device *vxd, struct vxd_pages *p)
++{
++	unsigned int i;
++
++	for (i = 0; i < p->count; i++) {
++		dma_unmap_page(vxd->dev, p->dma[i], PAGE_SIZE, DMA_BIDIRECTIONAL);
++		__free_page(p->pages[i]);
++	}
++	kvfree(p->pages);
++	kvfree(p->dma);
++	memset(p, 0, sizeof(*p));
++}
++
++static int vxd_pages_alloc(struct vxd_device *vxd, struct vxd_pages *p, u32 va, size_t size)
++{
++	unsigned int n = size >> PAGE_SHIFT;
++	int err = -ENOMEM;
++
++	p->pages = kvcalloc(n, sizeof(*p->pages), GFP_KERNEL);
++	p->dma = kvcalloc(n, sizeof(*p->dma), GFP_KERNEL);
++	if (!p->pages || !p->dma)
++		goto fail;
++	while (p->count < n) {
++		struct page *page = alloc_page(GFP_KERNEL | __GFP_ZERO);
++		dma_addr_t dma;
++
++		if (!page)
++			goto fail;
++		dma = dma_map_page(vxd->dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
++		if (dma_mapping_error(vxd->dev, dma)) {
++			__free_page(page);
++			goto fail;
++		}
++		p->pages[p->count] = page;
++		p->dma[p->count] = dma;
++		err = vxd_vm_map(&vxd->kvm, va + p->count * PAGE_SIZE, dma, PAGE_SIZE, 0);
++		p->count++;
++		if (err)
++			goto fail;
++		err = -ENOMEM;
++	}
++	return 0;
++fail:
++	vxd_pages_free(vxd, p);
++	return err;
++}
++
++int vxd_hw_init(struct vxd_device *vxd)
++{
++	int err;
++
++	spin_lock_init(&vxd->lock);
++	err = vxd_vm_init(vxd, &vxd->kvm);
++	if (err)
++		return err;
++	err = vxd_pages_alloc(vxd, &vxd->rendec_a, VXD_VA_RENDEC_A, VXD_RENDEC_A_SIZE);
++	if (err)
++		goto fail;
++	err = vxd_pages_alloc(vxd, &vxd->rendec_b, VXD_VA_RENDEC_B, VXD_RENDEC_B_SIZE);
++	if (err)
++		goto fail;
++	vxd->cmd = dma_alloc_coherent(vxd->dev, VXD_CMD_SIZE, &vxd->cmd_dma, GFP_KERNEL);
++	err = vxd->cmd ? vxd_vm_map(&vxd->kvm, VXD_VA_CMD, vxd->cmd_dma, VXD_CMD_SIZE,
++				    VXD_PTE_RO) : -ENOMEM;
++	if (err)
++		goto fail;
++	return 0;
++fail:
++	vxd_hw_fini(vxd);
++	return err;
++}
++
++void vxd_hw_fini(struct vxd_device *vxd)
++{
++	vxd_hw_stop(vxd);
++	if (vxd->cmd)
++		dma_free_coherent(vxd->dev, VXD_CMD_SIZE, vxd->cmd, vxd->cmd_dma);
++	vxd->cmd = NULL;
++	vxd_pages_free(vxd, &vxd->rendec_b);
++	vxd_pages_free(vxd, &vxd->rendec_a);
++	vxd_vm_fini(&vxd->kvm);
++}
++
++/* The MTX's registers and RAM answer the host while it holds the debug port. */
++
++static int vxd_mtx_claim(struct vxd_device *vxd)
++{
++	vxd_write(vxd, MSVDX_MTX_DEBUG, MTX_DBG_IS_SLAVE | FIELD_PREP(MTX_DBG_GPIO_IN, 2));
++	return vxd_poll(vxd, MSVDX_MTX_DEBUG, MTX_DBG_GPIO_OUT, 0);
++}
++
++static void vxd_mtx_release(struct vxd_device *vxd)
++{
++	vxd_write(vxd, MSVDX_MTX_DEBUG, MTX_DBG_IS_SLAVE);
++}
++
++static int vxd_mtx_ram(struct vxd_device *vxd, u32 id, u32 addr, const u32 *data, u32 words,
++		       bool verify)
++{
++	u32 bank_size = 4u << FIELD_GET(MTX_RAM_BANK_SIZE, vxd_read(vxd, MSVDX_MTX_DEBUG));
++	u32 bank = ~0u, i;
++	int err = vxd_poll(vxd, MTX_RAM_ACCESS_STATUS, MTX_MTX_MCM_STAT, MTX_MTX_MCM_STAT);
++
++	for (i = 0; i < words && !err; i++, addr += 4) {
++		if (id + addr / bank_size != bank) {
++			bank = id + addr / bank_size;
++			vxd_write(vxd, MTX_RAM_ACCESS_CONTROL, FIELD_PREP(MTX_MCMID, bank) |
++				  (addr & MTX_MCMADDR) | MTX_MCMAI | (verify ? MTX_MCMR : 0));
++			if (verify)
++				err = vxd_poll(vxd, MTX_RAM_ACCESS_STATUS, MTX_MTX_MCM_STAT,
++					       MTX_MTX_MCM_STAT);
++		}
++		if (!verify) {
++			vxd_write(vxd, MTX_RAM_ACCESS_DATA_TRANSFER, data[i]);
++		} else if (!err) {
++			u32 v = vxd_read(vxd, MTX_RAM_ACCESS_DATA_TRANSFER);
++
++			if (v != data[i]) {
++				dev_err(vxd->dev, "firmware word at %#x does not read back\n", addr);
++				return -EIO;
++			}
++		}
++		if (!err)
++			err = vxd_poll(vxd, MTX_RAM_ACCESS_STATUS, MTX_MTX_MCM_STAT,
++				       MTX_MTX_MCM_STAT);
++	}
++	return err;
++}
++
++static int vxd_load_firmware(struct vxd_device *vxd)
++{
++	u32 data = vxd->fw_data_addr - MTX_DATA_BASE;
++	bool verify;
++	int err;
++
++	vxd_write(vxd, MTX_SOFT_RESET, 1);
++	vxd_write(vxd, MSVDX_COMMS_SIGNATURE, 0);
++	vxd_write(vxd, MSVDX_COMMS_TO_HOST_RD_INDEX, 0);
++	vxd_write(vxd, MSVDX_COMMS_TO_HOST_WRT_INDEX, 0);
++	vxd_write(vxd, MSVDX_COMMS_TO_MTX_RD_INDEX, 0);
++	vxd_write(vxd, MSVDX_COMMS_TO_MTX_WRT_INDEX, 0);
++	vxd_write(vxd, MSVDX_COMMS_TO_MTX_CB_RD_INDEX, 0);
++	/* the value iOS uses; its two bits have no public names */
++	vxd_write(vxd, MSVDX_COMMS_OFFSET_FLAGS, 5);
++
++	err = vxd_mtx_claim(vxd);
++	for (verify = false; !err; verify = true) {
++		err = vxd_mtx_ram(vxd, MTX_MCMID_CODE, 0, vxd->fw_code, vxd->fw_code_words, verify);
++		if (!err)
++			err = vxd_mtx_ram(vxd, MTX_MCMID_DATA, data, vxd->fw_data,
++					  vxd->fw_data_words, verify);
++		if (verify)
++			break;
++	}
++	if (!err) {
++		vxd_write(vxd, MTX_REGISTER_READ_WRITE_DATA, MTX_CODE_BASE);
++		vxd_write(vxd, MTX_REGISTER_READ_WRITE_REQUEST, MTX_CORE_REG_PC);
++		err = vxd_poll(vxd, MTX_REGISTER_READ_WRITE_REQUEST, MTX_DREADY, MTX_DREADY);
++	}
++	vxd_mtx_release(vxd);
++	if (err)
++		return err;
++
++	vxd_write(vxd, MTX_ENABLE, MTX_ENABLE_MTX_ENABLE);
++	return vxd_poll(vxd, MSVDX_COMMS_SIGNATURE, ~0u, MSVDX_COMMS_SIGNATURE_VALUE);
++}
++
++static int vxd_reset(struct vxd_device *vxd)
++{
++	int err;
++
++	vxd_write(vxd, MSVDX_CONTROL, MSVDX_SOFT_RESET_ALL);
++	err = vxd_poll(vxd, MSVDX_CONTROL, MSVDX_SOFT_RESET, 0);
++	vxd_write(vxd, MSVDX_CONTROL, 0);
++	vxd_write(vxd, MSVDX_HOST_INTERRUPT_ENABLE, 0);
++	vxd_write(vxd, MSVDX_INTERRUPT_CLEAR, ~0u);
++	return err;
++}
++
++/* Power up, reset, start the firmware. The caller holds the device to itself. */
++int vxd_hw_start(struct vxd_device *vxd)
++{
++	u32 v;
++	int err, i;
++
++	err = vxd_gate(vxd, vxd->zone, true, false);
++	if (!err)
++		err = vxd_gate(vxd, vxd->gate, true, true);
++	if (err)
++		return dev_err_probe(vxd->dev, err, "no power: %#x %#x\n",
++				     readl(vxd->zone), readl(vxd->gate));
++	vxd->running = true;
++	vxd->vm = NULL;
++
++	err = vxd_reset(vxd);
++	if (err)
++		goto fail;
++	vxd_write(vxd, MSVDX_MAN_CLK_ENABLE, MSVDX_CLK_CORE | MSVDX_CLK_MTX | MSVDX_CLK_AUTO);
++	vxd_write(vxd, MSVDX_MMU_BANK_INDEX, 0);
++	vxd_write(vxd, MSVDX_MMU_DIR_LIST_BASE, vxd->kvm.pd_dma);
++	vxd_write(vxd, MSVDX_MMU_CONTROL0, MSVDX_MMU_FLUSH | MSVDX_MMU_INVALDC);
++	vxd_write(vxd, MSVDX_MMU_CONTROL0, 0);
++	vxd_write(vxd, MSVDX_MMU_TILE, 4);
++	vxd_write(vxd, MSVDX_COMMS_MSG_COUNTER, 0);
++
++	vxd_write(vxd, RENDEC_BASE_ADDR0, VXD_VA_RENDEC_A);
++	vxd_write(vxd, RENDEC_BASE_ADDR1, VXD_VA_RENDEC_B);
++	vxd_write(vxd, RENDEC_BUFFER_SIZE,
++		  FIELD_PREP(RENDEC_BUFFER_SIZE0, VXD_RENDEC_A_SIZE / SZ_4K) |
++		  FIELD_PREP(RENDEC_BUFFER_SIZE1, VXD_RENDEC_B_SIZE / SZ_4K));
++	vxd_write(vxd, RENDEC_CONTROL1, RENDEC_EXTERNAL_MEMORY |
++		  FIELD_PREP(RENDEC_BURST_SIZE_W, 1) | FIELD_PREP(RENDEC_BURST_SIZE_R, 1));
++	for (i = 0; i < 6; i++)
++		vxd_write(vxd, RENDEC_CONTEXT(i), 0x00101010);
++	vxd_write(vxd, RENDEC_CONTROL0, RENDEC_INITIALISE);
++
++	err = vxd_load_firmware(vxd);
++	if (err)
++		goto fail;
++
++	/* the firmware fills in its rings after the signature */
++	err = readl_poll_timeout(vxd->regs + MSVDX_COMMS_TO_HOST_BUF_SIZE, v, v, 10, 10000) ?:
++	      readl_poll_timeout(vxd->regs + MSVDX_COMMS_TO_MTX_BUF_SIZE, v, v, 10, 10000);
++	if (err)
++		goto fail;
++	vxd->to_mtx = MSVDX_VEC_RAM + (v >> 16);
++	vxd->to_mtx_words = v & 0xffff;
++	v = vxd_read(vxd, MSVDX_COMMS_TO_HOST_BUF_SIZE);
++	vxd->to_host = MSVDX_VEC_RAM + (v >> 16);
++	vxd->to_host_words = v & 0xffff;
++	if (!vxd->to_mtx_words || vxd->to_mtx + vxd->to_mtx_words * 4 > 0x3000 ||
++	    !vxd->to_host_words || vxd->to_host + vxd->to_host_words * 4 > 0x3000) {
++		dev_err(vxd->dev, "firmware reports impossible rings\n");
++		err = -EIO;
++		goto fail;
++	}
++	vxd_write(vxd, MSVDX_HOST_INTERRUPT_ENABLE, MSVDX_IRQ_MTX | MSVDX_IRQ_MMU_FAULT);
++	return 0;
++fail:
++	vxd_hw_dump(vxd, "start failed");
++	vxd_hw_stop(vxd);
++	return err;
++}
++
++/* The zone stays on: the GPU lives in it too. */
++void vxd_hw_stop(struct vxd_device *vxd)
++{
++	unsigned long flags;
++	u32 v;
++
++	if (!vxd->running)
++		return;
++	vxd_write(vxd, MSVDX_HOST_INTERRUPT_ENABLE, 0);
++	/* no memory request may be in flight when its page tables go away */
++	vxd_write(vxd, MSVDX_MMU_CONTROL0, MSVDX_MMU_PAUSE);
++	readl_poll_timeout(vxd->regs + MSVDX_MMU_MEM_REQ, v,
++			   !(v & MSVDX_MMU_TAG_OUTSTANDING), 10, 100000);
++	vxd_reset(vxd);
++	vxd_write(vxd, MSVDX_MAN_CLK_ENABLE, MSVDX_CLK_CORE);
++	spin_lock_irqsave(&vxd->lock, flags);
++	vxd->running = false;
++	vxd->vm = NULL;
++	spin_unlock_irqrestore(&vxd->lock, flags);
++	synchronize_irq(vxd->irq);
++	vxd_gate(vxd, vxd->gate, false, false);
++}
++
++void vxd_hw_dump(struct vxd_device *vxd, const char *why)
++{
++	dev_info(vxd->dev,
++		 "%s: MTX %#x irq %#x mmu %#x fault %#x req %#x sig %#x status %#x to-mtx %u/%u of %#x to-host %u/%u of %#x\n",
++		 why, vxd_read(vxd, MTX_ENABLE), vxd_read(vxd, MSVDX_INTERRUPT_STATUS),
++		 vxd_read(vxd, MSVDX_MMU_CONTROL0), vxd_read(vxd, MSVDX_MMU_STATUS),
++		 vxd_read(vxd, MSVDX_MMU_MEM_REQ), vxd_read(vxd, MSVDX_COMMS_SIGNATURE),
++		 vxd_read(vxd, MSVDX_COMMS_FW_STATUS),
++		 vxd_read(vxd, MSVDX_COMMS_TO_MTX_RD_INDEX),
++		 vxd_read(vxd, MSVDX_COMMS_TO_MTX_WRT_INDEX),
++		 vxd_read(vxd, MSVDX_COMMS_TO_MTX_BUF_SIZE),
++		 vxd_read(vxd, MSVDX_COMMS_TO_HOST_RD_INDEX),
++		 vxd_read(vxd, MSVDX_COMMS_TO_HOST_WRT_INDEX),
++		 vxd_read(vxd, MSVDX_COMMS_TO_HOST_BUF_SIZE));
++}
++
++/* Rings. One word always stays free, so equal indices mean empty. */
++
++int vxd_hw_send(struct vxd_device *vxd, const u32 *msg)
++{
++	u32 words = DIV_ROUND_UP(msg[0] & 0xff, 4), rd, wr, used, pad, i;
++	unsigned long flags;
++	int err = 0;
++
++	spin_lock_irqsave(&vxd->lock, flags);
++	rd = vxd_read(vxd, MSVDX_COMMS_TO_MTX_RD_INDEX);
++	wr = vxd_read(vxd, MSVDX_COMMS_TO_MTX_WRT_INDEX);
++	if (rd >= vxd->to_mtx_words || wr >= vxd->to_mtx_words) {
++		err = -EIO;
++		goto out;
++	}
++	used = wr >= rd ? wr - rd : wr - rd + vxd->to_mtx_words;
++	pad = wr + words > vxd->to_mtx_words ? vxd->to_mtx_words - wr : 0;
++	if (used + pad + words >= vxd->to_mtx_words) {
++		err = -EBUSY;
++		goto out;
++	}
++	if (pad) {
++		/* a message does not wrap; the size field of padding is 8 bits */
++		while (pad) {
++			u32 n = min(pad, 63u);
++
++			vxd_write(vxd, vxd->to_mtx + wr * 4, n * 4 | VXD_MSG_PADDING << 8);
++			wr += n;
++			pad -= n;
++		}
++		wr = 0;
++	}
++	for (i = 0; i < words; i++)
++		vxd_write(vxd, vxd->to_mtx + wr++ * 4, msg[i]);
++	if (wr == vxd->to_mtx_words)
++		wr = 0;
++	vxd_write(vxd, MSVDX_COMMS_TO_MTX_WRT_INDEX, wr);
++	vxd_write(vxd, MTX_KICKI, 1);
++out:
++	spin_unlock_irqrestore(&vxd->lock, flags);
++	return err;
++}
++
++/*
++ * Word 1 of a record holds the length, an address increment flag and the step;
++ * words 2 and 3 name the block that takes or gives the data and the burst. The
++ * values are those of iOS for each kind of transfer.
++ */
++static void vxd_record(struct vxd_device *vxd, unsigned int i, u32 w0, u32 w1, u32 w2, u32 w3,
++		       u32 addr, u32 next)
++{
++	u32 *r = vxd->cmd + (SZ_4K + i * VXD_RECORD_SIZE) / 4;
++
++	r[0] = w0;
++	r[1] = w1;
++	r[2] = w2;
++	r[3] = w3;
++	r[4] = 0;
++	r[5] = 0;
++	r[6] = addr;
++	r[7] = next;
++}
++
++/* Give the MTX one slice. The previous one must be finished. */
++int vxd_hw_slice(struct vxd_device *vxd, struct vxd_vm *vm, const struct vxd_slice *s,
++		 u32 context, u32 fence)
++{
++	const u32 last = VXD_LLDMA1_LAST;
++	u32 msg[8], addr = s->bitstream, left = s->bitstream_size, i = VXD_RECORD_BITSTREAM;
++	bool invalidate = xchg(&vm->dirty, false) || vxd->vm != vm;
++
++	memcpy(vxd->cmd, s->stream, s->stream_words * 4);
++	vxd_record(vxd, VXD_RECORD_STREAM, 0, last | 0x40000 | s->stream_words,
++		   0x350, 0x04000000, VXD_VA_CMD, 0);
++	vxd_record(vxd, VXD_RECORD_SAVE, VXD_LLDMA0_TO_MEMORY,
++		   last | 0x40000 | VXD_CONTEXT_SIZE / 4, 0x350, 0x04000001, VXD_VA_CONTEXT, 0);
++	vxd_record(vxd, VXD_RECORD_RESTORE, 0, last | 0x40000 | VXD_CONTEXT_SIZE / 4,
++		   0x350, 0x04000001, VXD_VA_CONTEXT, 0);
++	vxd_record(vxd, VXD_RECORD_VLC, FIELD_PREP(VXD_LLDMA0_WIDTH, 1),
++		   last | VXD_LLDMA1_INCR | s->vlc_words, 0x3000, 0x08000000, s->vlc_table, 0);
++	do {
++		u32 n = min(left, 0xffffu);
++
++		left -= n;
++		vxd_record(vxd, i, FIELD_PREP(VXD_LLDMA0_WIDTH, 2), (left ? 0 : last) | 0x40000 | n,
++			   0x820, 0x10000000, addr,
++			   left ? (VXD_VA_RECORDS + (i + 1) * VXD_RECORD_SIZE) >> 4 : 0);
++		addr += n;
++		i++;
++	} while (left);
++	dma_wmb();
++
++	vxd->vm = vm;
++	msg[0] = sizeof(msg) | VXD_MSG_RENDER << 8 | (s->stream_words * 4) << 16;
++	msg[1] = vm->pd_dma | invalidate;
++	msg[2] = VXD_VA_RECORDS;
++	msg[3] = context;
++	msg[4] = fence;
++	msg[5] = s->operating_mode;
++	msg[6] = s->mbs;
++	msg[7] = s->flags | VXD_RENDER_HOST_INT;
++	return vxd_hw_send(vxd, msg);
++}
++
++static bool vxd_receive(struct vxd_device *vxd, struct vxd_msg *msg)
++{
++	u32 rd = vxd_read(vxd, MSVDX_COMMS_TO_HOST_RD_INDEX);
++	u32 wr = vxd_read(vxd, MSVDX_COMMS_TO_HOST_WRT_INDEX);
++	u32 i;
++
++	if (rd == wr || rd >= vxd->to_host_words || wr >= vxd->to_host_words)
++		return false;
++	msg->words = 1;
++	for (i = 0; i < msg->words; i++) {
++		msg->w[i] = vxd_read(vxd, vxd->to_host + rd * 4);
++		if (++rd == vxd->to_host_words)
++			rd = 0;
++		if (!i)
++			msg->words = clamp(DIV_ROUND_UP(msg->w[0] & 0xff, 4), 1, VXD_MSG_MAX_WORDS);
++	}
++	vxd_write(vxd, MSVDX_COMMS_TO_HOST_RD_INDEX, rd);
++	return true;
++}
++
++irqreturn_t vxd_hw_irq(int irq, void *data)
++{
++	struct vxd_device *vxd = data;
++	struct vxd_msg msg;
++	int budget = 64;
++	u32 status;
++
++	spin_lock(&vxd->lock);
++	if (!vxd->running)
++		goto none;
++	status = vxd_read(vxd, MSVDX_INTERRUPT_STATUS) & (MSVDX_IRQ_MTX | MSVDX_IRQ_MMU_FAULT);
++	if (!status)
++		goto none;
++	vxd_write(vxd, MSVDX_INTERRUPT_CLEAR, status);
++	if (status & MSVDX_IRQ_MMU_FAULT) {
++		u32 addr = vxd_read(vxd, MSVDX_MMU_STATUS);
++
++		/* a fault repeats until the block is reset */
++		vxd_write(vxd, MSVDX_HOST_INTERRUPT_ENABLE, MSVDX_IRQ_MTX);
++		if (vxd->fault)
++			vxd->fault(vxd, status, addr);
++	}
++	if (status & MSVDX_IRQ_MTX)
++		while (budget-- && vxd_receive(vxd, &msg))
++			if (vxd->message)
++				vxd->message(vxd, &msg);
++	spin_unlock(&vxd->lock);
++	return IRQ_HANDLED;
++none:
++	spin_unlock(&vxd->lock);
++	return IRQ_NONE;
++}
+--- a/drivers/gpu/drm/vxd375/vxd375_regs.h
++++ b/drivers/gpu/drm/vxd375/vxd375_regs.h
+@@ -0,0 +1,129 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Registers of the Imagination VXD375 (MSVDX) video decoder.
++ *
++ * Names follow Intel's psb and cedarview drivers (Copyright (c) 2007 Intel
++ * Corporation, Copyright (c) Imagination Technologies Limited).
++ */
++#ifndef VXD375_REGS_H
++#define VXD375_REGS_H
++
++#include <linux/bits.h>
++
++/* MTX, the control processor */
++#define MTX_ENABLE			0x0000
++#define  MTX_ENABLE_MTX_ENABLE		BIT(0)
++#define MTX_KICKI			0x0080
++#define MTX_REGISTER_READ_WRITE_DATA	0x00f8
++#define MTX_REGISTER_READ_WRITE_REQUEST	0x00fc
++#define  MTX_RNW			BIT(16)
++#define  MTX_DREADY			BIT(31)
++#define  MTX_CORE_REG_PC		0x5
++#define MTX_RAM_ACCESS_DATA_TRANSFER	0x0104
++#define MTX_RAM_ACCESS_CONTROL		0x0108
++#define  MTX_MCMR			BIT(0)	/* read */
++#define  MTX_MCMAI			BIT(1)	/* auto-increment */
++#define  MTX_MCMADDR			GENMASK(19, 2)
++#define  MTX_MCMID			GENMASK(27, 20)
++#define   MTX_MCMID_CODE		0x10
++#define   MTX_MCMID_DATA		0x18
++#define MTX_RAM_ACCESS_STATUS		0x010c
++#define  MTX_MTX_MCM_STAT		BIT(0)
++#define MTX_SOFT_RESET			0x0200
++
++/* Render decoder: the ring between the front end and the back end */
++#define RENDEC_CONTROL0			0x0868
++#define  RENDEC_INITIALISE		BIT(0)
++#define RENDEC_CONTROL1			0x086c
++#define  RENDEC_BURST_SIZE_R		GENMASK(17, 16)
++#define  RENDEC_BURST_SIZE_W		GENMASK(19, 18)
++#define  RENDEC_EXTERNAL_MEMORY		BIT(24)
++#define RENDEC_BUFFER_SIZE		0x0870
++#define  RENDEC_BUFFER_SIZE0		GENMASK(15, 0)	/* pages */
++#define  RENDEC_BUFFER_SIZE1		GENMASK(31, 16)
++#define RENDEC_BASE_ADDR0		0x0874
++#define RENDEC_BASE_ADDR1		0x0878
++#define RENDEC_READ_DATA		0x0898
++#define RENDEC_CONTEXT(n)		(0x0950 + 4 * (n))	/* 0..5 */
++
++/* System */
++#define MSVDX_CONTROL			0x0600
++#define  MSVDX_SOFT_RESET		BIT(8)
++#define  MSVDX_SOFT_RESET_ALL		0x11110100
++#define MSVDX_INTERRUPT_STATUS		0x0608
++#define MSVDX_INTERRUPT_CLEAR		0x060c
++#define MSVDX_HOST_INTERRUPT_ENABLE	0x0610
++#define  MSVDX_IRQ_MMU_FAULT		GENMASK(11, 8)
++#define  MSVDX_IRQ_MTX			BIT(14)
++#define MSVDX_MAN_CLK_ENABLE		0x0620
++#define  MSVDX_CLK_CORE			BIT(0)
++#define  MSVDX_CLK_MTX			BIT(6)
++#define  MSVDX_CLK_AUTO			GENMASK(21, 17)	/* the five others, on demand */
++#define MSVDX_CORE_REV			0x0640
++#define MSVDX_MMU_CONTROL0		0x0680
++#define  MSVDX_MMU_PAUSE		BIT(1)
++#define  MSVDX_MMU_FLUSH		BIT(2)
++#define  MSVDX_MMU_INVALDC		BIT(3)
++#define  MSVDX_MMU_BYPASS		GENMASK(27, 24)
++#define MSVDX_MMU_BANK_INDEX		0x0688
++#define MSVDX_MMU_STATUS		0x068c
++#define  MSVDX_MMU_FAULT_ADDR		GENMASK(31, 12)
++#define MSVDX_MMU_DIR_LIST_BASE		0x0694
++#define MSVDX_MMU_MEM_REQ		0x06d0
++#define  MSVDX_MMU_TAG_OUTSTANDING	GENMASK(7, 0)
++#define MSVDX_MMU_TILE			0x06d4
++#define MSVDX_MTX_DEBUG			0x06f0
++#define  MTX_DBG_GPIO_IN		GENMASK(1, 0)
++#define  MTX_DBG_IS_SLAVE		BIT(2)
++#define  MTX_DBG_GPIO_OUT		GENMASK(4, 3)
++#define  MTX_RAM_BANK_SIZE		GENMASK(19, 16)	/* log2(bytes) - 2 */
++
++/* Communication area, in the VEC's local RAM */
++#define MSVDX_VEC_RAM			0x2000
++#define MSVDX_COMMS_FW_STATUS		0x2fd0
++#define  MSVDX_FW_STATUS_HW_IDLE	BIT(0)
++#define MSVDX_COMMS_OFFSET_FLAGS	0x2fd8
++#define MSVDX_COMMS_MSG_COUNTER		0x2fdc
++#define MSVDX_COMMS_SIGNATURE		0x2fe0
++#define  MSVDX_COMMS_SIGNATURE_VALUE	0xa5a5a5a5
++#define MSVDX_COMMS_TO_HOST_BUF_SIZE	0x2fe4	/* words, byte offset << 16 */
++#define MSVDX_COMMS_TO_HOST_RD_INDEX	0x2fe8
++#define MSVDX_COMMS_TO_HOST_WRT_INDEX	0x2fec
++#define MSVDX_COMMS_TO_MTX_BUF_SIZE	0x2ff0
++#define MSVDX_COMMS_TO_MTX_RD_INDEX	0x2ff4
++#define MSVDX_COMMS_TO_MTX_CB_RD_INDEX	0x2ff8
++#define MSVDX_COMMS_TO_MTX_WRT_INDEX	0x2ffc
++
++/* Fields of a DMA record, eight words in memory */
++#define VXD_LLDMA0_WIDTH		GENMASK(29, 28)	/* 0: 32 bits, 1: 16, 2: 8 */
++#define VXD_LLDMA0_TO_MEMORY		BIT(30)
++#define VXD_LLDMA1_LENGTH		GENMASK(15, 0)	/* units of the width */
++#define VXD_LLDMA1_INCR			BIT(16)
++#define VXD_LLDMA1_LAST			BIT(31)
++
++/* Flags of a render message */
++#define VXD_RENDER_HOST_INT		BIT(14)
++
++/* Page table entries */
++#define VXD_PTE_VALID			BIT(0)
++#define VXD_PTE_WO			BIT(1)
++#define VXD_PTE_RO			BIT(2)
++
++/* Messages: word 0 is size in bytes | id << 8 */
++#define VXD_MSG_PADDING			0x00
++#define VXD_MSG_INIT			0x80
++#define VXD_MSG_RENDER			0x81
++#define VXD_MSG_DEBLOCK			0x82
++#define VXD_MSG_OOLD			0x83
++#define VXD_MSG_TEST1			0x84
++#define VXD_MSG_TEST2			0x85
++#define VXD_MSG_CMD_COMPLETED		0xc0
++#define VXD_MSG_CMD_COMPLETED_BATCH	0xc1
++#define VXD_MSG_DEBLOCK_REQUIRED	0xc2
++#define VXD_MSG_TEST_RESPONSE		0xc3
++#define VXD_MSG_ACK			0xc4
++#define VXD_MSG_CMD_FAILED		0xc5
++#define VXD_MSG_CMD_UNSUPPORTED		0xc6
++#define VXD_MSG_CMD_HW_PANIC		0xc7
++
++#endif
+--- a/drivers/gpu/drm/vxd375/vxd375_stream.c
++++ b/drivers/gpu/drm/vxd375/vxd375_stream.c
+@@ -0,0 +1,162 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Checks a client's command stream (see vxd375_drm.h) and puts the addresses
++ * of the driver's DMA records into it.
++ *
++ * The MTX executes the stream with full access to the block's registers. Only
++ * registers that describe a slice pass, so a client can reach neither the page
++ * directory nor the DMA controller, and addresses in the driver's own part of
++ * the address space are refused.
++ */
++
++#include <linux/array_size.h>
++#include <linux/errno.h>
++
++#include "vxd375.h"
++
++#define CMD_REGVALPAIR_WRITE	0x10000000
++#define CMD_RENDEC_WRITE	0x20000000
++#define CMD_HEADER		0x70000000
++#define CMD_LLDMA		0xa0000000
++#define CMD_SR_SETUP		0xb0000001	/* with emulation prevention bytes removed */
++#define CMD_SLLDMA		0xc0000000
++
++#define RENDEC_SLICE_HEADER	0x0001000b
++#define RENDEC_CK_START		0x0000fff0
++#define RENDEC_CK_SYMBOLS	0x07ff0000
++#define RENDEC_SEPARATOR	0x00000007
++
++#define MTX_REGISTERS		0x04800000
++
++struct vxd_range {
++	u16 first, last;
++};
++
++static const u32 stream_end[] = { 0x40000000, 0x60000000, 0x00040000 };
++
++/* front end: entropy decoder control, VLC tables, H.264 slice state */
++static const struct vxd_range pair_regs[] = {
++	{ 0x80c, 0x80c }, { 0x8ec, 0x940 }, { 0xa00, 0xa18 },
++};
++
++/* back end: scaling lists, H.264 slice state, command registers */
++static const struct vxd_range chunk_regs[] = {
++	{ 0x700, 0x7dc }, { 0x810, 0x810 }, { 0xa50, 0xbfc }, { 0x1000, 0x1024 },
++	{ 0x1100, 0x117c }, { 0x1200, 0x13fc }, { 0x1400, 0x1400 },
++};
++
++/*
++ * Registers that hold an address: macroblock parameters of this and of the
++ * co-located picture, planes, working buffer, planes of the references.
++ */
++static const struct vxd_range address_regs[] = {
++	{ 0xaec, 0xaec }, { 0xaf8, 0xaf8 }, { 0x100c, 0x1018 }, { 0x1100, 0x117c },
++};
++
++static bool in_ranges(const struct vxd_range *r, size_t n, u32 first, u32 last)
++{
++	while (n--) {
++		if (first >= r->first && last <= r->last)
++			return true;
++		r++;
++	}
++	return false;
++}
++
++/* 0 and the value iOS gives unused references are never mapped. */
++static bool vxd_address_ok(u32 addr)
++{
++	return !addr || addr == 0xdeadbeef || (addr >= VXD_VA_USER && addr < VXD_VA_END);
++}
++
++static int check_rendec(const u32 *w, u32 n)
++{
++	u32 i, j;
++
++	if (n < 3 || w[0] != RENDEC_SLICE_HEADER || w[n - 1] != RENDEC_SEPARATOR)
++		return -EINVAL;
++	for (i = 2; i < n - 1; ) {
++		u32 reg = (w[i] & RENDEC_CK_START) >> 2;
++		u32 symbols = ((w[i] & RENDEC_CK_SYMBOLS) >> 16) + 1, count = symbols / 2;
++
++		if ((w[i] & ~(RENDEC_CK_START | RENDEC_CK_SYMBOLS)) != 3 || symbols & 1 ||
++		    count > n - 2 - i ||
++		    !in_ranges(chunk_regs, ARRAY_SIZE(chunk_regs), reg, reg + (count - 1) * 4))
++			return -EINVAL;
++		for (j = 1; j <= count; j++, reg += 4)
++			if (!vxd_address_ok(w[i + j]) &&
++			    in_ranges(address_regs, ARRAY_SIZE(address_regs), reg, reg))
++				return -EFAULT;
++		i += 1 + count;
++	}
++	return 0;
++}
++
++int vxd_stream_check(u32 *w, u32 n, u32 bitstream_size)
++{
++	bool vlc = false, setup = false, feed = false;
++	u32 i, j, count, end;
++	int err;
++
++	if (n < 4 + ARRAY_SIZE(stream_end))
++		return -EINVAL;
++	end = n - ARRAY_SIZE(stream_end);
++	for (j = 0; j < ARRAY_SIZE(stream_end); j++)
++		if (w[end + j] != stream_end[j])
++			return -EINVAL;
++	if (w[0] != CMD_HEADER || w[2] || w[3])
++		return -EINVAL;
++	w[2] = VXD_VA_RECORDS + VXD_RECORD_SAVE * VXD_RECORD_SIZE;
++	w[3] = VXD_VA_RECORDS + VXD_RECORD_RESTORE * VXD_RECORD_SIZE;
++
++	for (i = 4; i < end; ) {
++		u32 cmd = w[i], left = end - i - 1;
++
++		switch (cmd & 0xf0000000) {
++		case CMD_REGVALPAIR_WRITE:
++			count = cmd & 0x0fffffff;
++			if (!count || count > left / 2)
++				return -EINVAL;
++			for (j = 0; j < count; j++) {
++				u32 reg = w[i + 1 + 2 * j] - MTX_REGISTERS;
++
++				if (reg & 3 ||
++				    !in_ranges(pair_regs, ARRAY_SIZE(pair_regs), reg, reg))
++					return -EINVAL;
++			}
++			i += 1 + 2 * count;
++			break;
++		case CMD_RENDEC_WRITE:
++			count = cmd & 0x0fffffff;
++			if (count > left)
++				return -EINVAL;
++			err = check_rendec(w + i + 1, count);
++			if (err)
++				return err;
++			i += 1 + count;
++			break;
++		case CMD_SR_SETUP & 0xf0000000:
++			if (cmd != CMD_SR_SETUP || left < 2 || setup ||
++			    w[i + 2] != bitstream_size || w[i + 1] / 8 >= bitstream_size)
++				return -EINVAL;
++			setup = true;
++			i += 3;
++			break;
++		case CMD_SLLDMA:
++			if (cmd != CMD_SLLDMA || vlc)
++				return -EINVAL;
++			vlc = true;
++			w[i++] |= (VXD_VA_RECORDS + VXD_RECORD_VLC * VXD_RECORD_SIZE) >> 4;
++			break;
++		case CMD_LLDMA:
++			if (cmd != CMD_LLDMA || !setup || feed)
++				return -EINVAL;
++			feed = true;
++			w[i++] |= (VXD_VA_RECORDS + VXD_RECORD_BITSTREAM * VXD_RECORD_SIZE) >> 4;
++			break;
++		default:
++			return -EINVAL;
++		}
++	}
++	return feed ? 0 : -EINVAL;
++}
+--- a/include/uapi/drm/vxd375_drm.h
++++ b/include/uapi/drm/vxd375_drm.h
+@@ -0,0 +1,117 @@
++/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
++/*
++ * Userspace interface of the VXD375 video decoder (Apple A4), a DRM render node.
++ *
++ * A client (one open of the node) decodes one stream: the kernel keeps what the
++ * firmware saves between its slices. A client owns an address space of the
++ * decoder. Every buffer it creates or imports gets an address there; command
++ * streams name buffers by address.
++ */
++#ifndef VXD375_DRM_H
++#define VXD375_DRM_H
++
++#include "drm.h"
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++#define DRM_VXD375_GEM_CREATE	0x00
++#define DRM_VXD375_GEM_INFO	0x01
++#define DRM_VXD375_SUBMIT	0x02
++#define DRM_VXD375_WAIT		0x03
++
++/*
++ * Make a buffer: physically contiguous, zeroed, write-combined for the CPU.
++ * Export it with DRM_IOCTL_PRIME_HANDLE_TO_FD.
++ */
++struct drm_vxd375_gem_create {
++	__u32 size;		/* in: bytes; out: rounded up to pages */
++	__u32 flags;		/* 0 */
++	__u32 handle;		/* out */
++	__u32 address;		/* out: decoder address */
++	__u64 mmap_offset;	/* out: for mmap() of the DRM file */
++};
++
++/* The same facts about a buffer the client already has, such as an import. */
++struct drm_vxd375_gem_info {
++	__u32 handle;
++	__u32 size;		/* out */
++	__u32 address;		/* out */
++	__u32 pad;
++	__u64 mmap_offset;	/* out; 0 for an import */
++};
++
++/* The values of the render message's flags word a client may set */
++#define DRM_VXD375_SLICE_FIRST		0x0001	/* first slice of the picture */
++#define DRM_VXD375_SLICE_MBAFF		0x0002
++#define DRM_VXD375_SLICE_LAST		0x0004
++#define DRM_VXD375_SLICE_DEBLOCK	0x0008	/* two-pass deblocking */
++#define DRM_VXD375_SLICE_VLD		0x0800	/* the decoder parses the slice */
++
++/*
++ * One slice. The command stream has this form (32-bit words):
++ *
++ *   0x70000000, SLICE_PARAMS, 0, 0	header; the kernel fills in the zeros
++ *   0xc0000000				load the VLC table
++ *   0x10000000 | n, n * {0x04800000 + register, value}
++ *					registers 0x80c, 0x8ec-0x940, 0xa00-0xa18
++ *   0xb0000001, bit offset, bitstream_size
++ *   0xa0000000				feed the bitstream
++ *   0x20000000 | n, n words		RENDEC block: 0x0001000b, one word, then chunks
++ *					(count * 2 - 1) << 16 | register << 2 | 3, values;
++ *					then 0x00000007
++ *   0x40000000, 0x60000000, 0x00040000	end, the last three words
++ *
++ * The parts between header and end may come in any order and repeat. Chunk
++ * registers are 0x700-0x7dc, 0x810, 0xa50-0xbfc, 0x1000-0x1024, 0x1100-0x117c,
++ * 0x1200-0x13fc and 0x1400. Those that hold an address take one of the client's
++ * range, 0 or 0xdeadbeef (unused).
++ */
++struct drm_vxd375_slice {
++	__u64 stream;		/* user pointer */
++	__u32 stream_words;	/* at most 1023 */
++	__u32 bitstream;	/* decoder address of the NAL unit's first byte */
++	__u32 bitstream_size;	/* bytes */
++	__u32 operating_mode;	/* as in the chunk at 0x1008 */
++	__u16 first_mb;		/* y << 8 | x */
++	__u16 last_mb;		/* of the picture */
++	__u32 flags;		/* DRM_VXD375_SLICE_* */
++};
++
++/*
++ * Queue the slices of one picture. Clients' jobs run in the order of their
++ * submission. Buffers may be closed at any time: that waits for the jobs.
++ */
++struct drm_vxd375_submit {
++	__u64 slices;		/* user pointer to struct drm_vxd375_slice */
++	__u32 slice_count;	/* at most 64 */
++	__u32 pad;		/* 0 */
++	__u32 vlc_table;	/* address of the table of vlc_words 16-bit words, 16-byte aligned */
++	__u32 vlc_words;	/* at most 1024; 520 for H.264 */
++	__u32 flags;		/* 0 */
++	__u32 seqno;		/* out: grows by 1 with every job of the client, from 1 */
++};
++
++#define DRM_VXD375_JOB_FAILED	0x01	/* the picture is damaged; decoding can go on */
++
++struct drm_vxd375_wait {
++	__u32 seqno;
++	__u32 status;		/* out: DRM_VXD375_JOB_*; known for the last 32 jobs */
++	__s64 timeout_ns;	/* relative; 0 asks without waiting; -ETIMEDOUT when not done */
++};
++
++#define DRM_IOCTL_VXD375_GEM_CREATE \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_VXD375_GEM_CREATE, struct drm_vxd375_gem_create)
++#define DRM_IOCTL_VXD375_GEM_INFO \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_VXD375_GEM_INFO, struct drm_vxd375_gem_info)
++#define DRM_IOCTL_VXD375_SUBMIT \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_VXD375_SUBMIT, struct drm_vxd375_submit)
++#define DRM_IOCTL_VXD375_WAIT \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_VXD375_WAIT, struct drm_vxd375_wait)
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif

@@ -17,6 +17,9 @@ against that list:
             ibec-autoboot.S, which starts the payload, and its RAM clear
             is gone so that the staged payload survives
 
+and the video decoder's firmware, vxd375_fw.bin (vxd375.py), which has its
+own checksum.
+
 HOOKS is the directory with ibss-chain.bin and ibec-autoboot.bin, the two
 hooks assembled by scripts/build-ios-programs (ios/prebuilt).
 
@@ -28,6 +31,8 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
+
+import vxd375
 
 HERE = Path(__file__).resolve().parent
 
@@ -168,6 +173,10 @@ def main(argv):
     with zipfile.ZipFile(ipsw) as archive:
         ibss = patched(archive, "iBSS.k48ap.RELEASE.dfu")
         ibec = patched(archive, "iBEC.k48ap.RELEASE.dfu")
+        try:
+            decoder = vxd375.firmware(member(archive, "kernelcache.release.k48"))
+        except vxd375.Error as error:
+            fail(str(error))
     files = {
         "/%s/ibss.bin" % DIRECTORY: chain_ibss(ibss, (hooks / "ibss-chain.bin").read_bytes()),
         "/%s/ibec.bin" % DIRECTORY: autoboot_ibec(ibec, (hooks / "ibec-autoboot.bin").read_bytes()),
@@ -186,6 +195,7 @@ def main(argv):
         target = out / path.lstrip("/")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
+    (out / DIRECTORY / "vxd375_fw.bin").write_bytes(decoder)
     print("Apple files derived and checked: %s" % ", ".join(sorted(Path(p).name for p in files)))
     return 0
 

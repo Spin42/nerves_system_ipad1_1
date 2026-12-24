@@ -66,8 +66,9 @@ On the computer: Elixir with the usual
 The prepare step fetches the iPad1,1 iOS 5.1.1 restore image
 (`iPad1,1_5.1.1_9B206_Restore.ipsw`) from Apple's download server, checks it
 against Apple's SHA-1, and derives Apple's loaders iBSS and iBEC from it with
-the published firmware keys of that build. The package it builds contains
-Apple's code. **Do not redistribute it**; everyone prepares their own.
+the published firmware keys of that build, and the video decoder's firmware
+from its kernel. The package it builds contains Apple's code. **Do not
+redistribute it**; everyone prepares their own.
 
 ## Getting started
 
@@ -255,7 +256,8 @@ Checked on two iPad1,1 (16 GB, iOS 5.1.1):
 | USB host, through `/sys/class/usb_role` | the controllers start; no device tried |
 | Sleep, with `ipad1-sleep [SECONDS]` | yes, woken by its alarm; Home, Sleep and touch not tried in Nerves. One sleep in testing did not come back and the watchdog restarted the iPad; the cause is not known |
 | Dock video output, with `modprobe s5l8930x-dp` (`/dev/dri/card2`) | the driver loads and its display pipe runs at 60 Hz; no adapter or picture tried |
-| Video decoder, 3G and GPS | no |
+| Video decoder (H.264, `vxd375` render node), with Apple's firmware taken from the IPSW | decodes 512x288 and 1280x720 test video exactly; no player included yet |
+| 3G and GPS | no |
 | Starting without iOS | no |
 
 ## Development
@@ -304,6 +306,8 @@ This work stands on:
   whose SD host driver the kernel uses
 - `nerves_system_ipad2_1`, whose structure, firmware layout and launcher this
   system follows
+- Intel's psb and Cedarview DRM drivers and psb_video, whose register names and
+  stream format the video decoder's driver follows
 - iBoot32Patcher by iH8sn0w, whose signature patches for these loaders are
   reproduced as byte patches
 - the Nerves project

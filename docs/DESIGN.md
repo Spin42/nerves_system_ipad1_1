@@ -90,7 +90,8 @@ The trial and revert rule is the iPad 2's (`ios/lib/slot.c`).
 
 ### The firmware region
 
-Apple's firmware for the Wi-Fi, Bluetooth and touch chips may not be shipped.
+Apple's firmware for the Wi-Fi, Bluetooth and touch chips and the video decoder
+may not be shipped.
 The helper copies it from iOS into the region at 1 MiB + 128 KiB, when the region does not already hold the same files:
 
     offset 0   "NWF1"
@@ -108,13 +109,15 @@ with the names Linux expects:
 | `BCM4329B1.hcd` | the iPad 1's patchram inside `/usr/sbin/BlueTool` (`ios/lib/bluetool.c`) |
 | `z2f13.bin` | `/usr/share/firmware/multitouch/iPad.mtprops` |
 | `z2f13-calibration.bin` | this iPad's own, from the I/O Registry (`AppleMultitouchZ2SPI`) |
+| `vxd375_fw.bin` | the kernel; `scripts/prepare` takes it out of the IPSW's kernelcache (`ios/bootchain/vxd375.py`) and the package carries it |
 
-Without the last three, Nerves starts without Bluetooth's patch or without
-the touchscreen. The NVRAM gets a `macaddr=` line when it has none
+Without the last four, Nerves starts without Bluetooth's patch, the
+touchscreen or the video decoder. The NVRAM gets a `macaddr=` line when it has none
 (the iPad's own Wi-Fi address, from iOS). The initramfs reads the region
 from `/dev/nbd0`, checks it, and puts the files in a tmpfs that it mounts
 over the new root's `/lib/firmware/brcm` before switch_root;
-`/lib/firmware/apple`, where the touchscreen's driver looks, is a link to it.
+`/lib/firmware/apple`, where the touchscreen's and the decoder's drivers look,
+is a link to it.
 The drivers that need these files are modules, loaded once Nerves runs.
 
 ## The flash: k48yaftl over NBD

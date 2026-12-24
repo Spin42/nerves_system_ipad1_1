@@ -87,6 +87,7 @@ def main(argv):
         (DIRECTORY + "k48ap-hold", 0o755, read(programs / "k48ap-hold")),
         (DIRECTORY + "nerves-partition", 0o755, read(programs / "nerves-partition")),
         (DIRECTORY + "stub.bin", 0o644, read(programs / "stub.bin")),
+        (DIRECTORY + "vxd375_fw.bin", 0o644, read(apple / "usr/local/nerves-ipad1/vxd375_fw.bin")),
     ]
     control = [("./", 0o755, None), ("./control", 0o644, CONTROL.format(version=version).encode())]
     for script in ("preinst", "postinst", "postrm"):

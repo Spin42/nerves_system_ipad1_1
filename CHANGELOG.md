@@ -4,10 +4,11 @@
 
 * New hardware: touchscreen, sound, Bluetooth, accelerometer, compass, light
   sensor, clock, buttons, headphone jack, CPU speed by load and USB host.
-  The touchscreen and Bluetooth need the new launcher package: run
-  `mix ipad1.prepare` and `mix ipad1.install` again
+  The touchscreen, Bluetooth and the video decoder need the new launcher
+  package: run `mix ipad1.prepare` and `mix ipad1.install` again
 * OpenGL ES 2 on the GPU, through the `powervr_sgx` kernel driver and Mesa
 * `ipad1-sleep [SECONDS]` puts the iPad to sleep
+* A driver for the H.264 video decoder (`vxd375`)
 * BlueZ, started by `ipad1-bluetooth start`
 * A driver for video on the dock connector, not yet tried with an adapter:
   `modprobe s5l8930x-dp`

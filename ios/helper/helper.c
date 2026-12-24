@@ -84,6 +84,7 @@ extern int IOObjectRelease(unsigned);
 #define BLUETOOL "/usr/sbin/BlueTool"
 #define TOUCH "/usr/share/firmware/multitouch/iPad.mtprops"
 #define TOUCH_CALIBRATION 1024
+#define DECODER "/usr/local/nerves-ipad1/vxd375_fw.bin"
 #define BLOCK 4096UL
 #define UTF8 0x08000100U
 #define O_RDWR 2
@@ -297,10 +298,10 @@ static void *touch_calibration(void)
  * iOS's files are missing. */
 static long wifi_region(void)
 {
-    unsigned char *firmware, *text, *tool, mac[6], digest[32];
-    size_t firmware_size = 0, text_size = 0, tool_size = 0;
+    unsigned char *firmware, *text, *tool, *decoder, mac[6], digest[32];
+    size_t firmware_size = 0, text_size = 0, tool_size = 0, decoder_size = 0;
     unsigned long nvram_size, used;
-    struct wifi_file files[5];
+    struct wifi_file files[6];
     unsigned count = 2;
     void *touch, *calibration;
     firmware = read_file(WIFI "duo.bin", &firmware_size);
@@ -332,11 +333,17 @@ static long wifi_region(void)
     } else {
         say("Touchscreen: iOS's firmware or calibration is missing.");
     }
+    decoder = read_file(DECODER, &decoder_size);
+    if (decoder)
+        files[count++] = (struct wifi_file){"vxd375_fw.bin", decoder, decoder_size};
+    else
+        say("Video decoder: its firmware is missing from the package.");
     used = nvram_size ? wifi_region_build(wifi_next, sizeof(wifi_next), files, count) : 0;
     if (touch)
         CFRelease(touch);
     if (calibration)
         CFRelease(calibration);
+    free(decoder);
     free(tool);
     free(firmware);
     free(text);
