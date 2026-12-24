@@ -1,0 +1,156 @@
+Subject: [PATCH] Input: apple_z2f13 - power it as iOS does
+
+Keep the supply off for 200 ms, with no line driven high into the
+unpowered chip, and wait 15 ms after the clock starts. Restart the chip
+whenever it holds its attention line without a good frame, so that it
+cannot go deaf without a word.
+---
+diff --git a/drivers/input/touchscreen/apple_z2f13.c b/drivers/input/touchscreen/apple_z2f13.c
+--- a/drivers/input/touchscreen/apple_z2f13.c
++++ b/drivers/input/touchscreen/apple_z2f13.c
+@@ -68,7 +68,7 @@ struct z2 {
+ 	struct input_dev *input;
+ 	struct touchscreen_properties prop;
+ 	struct gpio_desc *reset, *download, *irq_gpio;
+-	struct regulator_bulk_data supplies[2];
++	struct regulator *vdd, *clk32k;
+ 	struct completion attn;
+ 	struct delayed_work restart;
+ 	const u8 *fw, *cal;
+@@ -78,17 +78,39 @@ struct z2 {
+ 	u8 *tx, *rx;
+ };
+ 
++/* The order and the delays are iOS's. No line may feed the chip while its
++ * supply is off; it is off for at least 200 ms. */
+ static int z2_power(struct z2 *z, bool on)
+ {
++	struct gpio_desc *cs = spi_get_csgpiod(z->spi, 0);
+ 	int ret;
+ 
+ 	if (z->powered == on)
+ 		return 0;
+-	ret = on ? regulator_bulk_enable(2, z->supplies) :
+-		   regulator_bulk_disable(2, z->supplies);
+-	if (!ret)
+-		z->powered = on;
+-	return ret;
++	if (!on) {
++		gpiod_set_value_cansleep(z->reset, 1);
++		gpiod_set_raw_value_cansleep(z->download, 0);
++		gpiod_set_raw_value_cansleep(cs, 0);
++		regulator_disable(z->clk32k);
++		regulator_disable(z->vdd);
++		z->powered = false;
++		msleep(200);
++		return 0;
++	}
++	ret = regulator_enable(z->vdd);
++	if (ret)
++		return ret;
++	usleep_range(2000, 2500);
++	gpiod_set_value_cansleep(cs, 0);
++	gpiod_set_value_cansleep(z->download, 0);
++	ret = regulator_enable(z->clk32k);
++	if (ret) {
++		regulator_disable(z->vdd);
++		return ret;
++	}
++	z->powered = true;
++	msleep(15);
++	return 0;
+ }
+ 
+ static u16 z2_sum(const u8 *p, size_t n)
+@@ -443,25 +465,21 @@ static int z2_read_frame(struct z2 *z)
+ static irqreturn_t z2_irq(int irq, void *data)
+ {
+ 	struct z2 *z = data;
+-	int i, ret, bad = 0;
++	int bad = 0;
+ 
+ 	if (!READ_ONCE(z->running)) {
+ 		complete(&z->attn);
+ 		return IRQ_HANDLED;
+ 	}
+-	/* The interrupt is an edge: read until the line is let go. */
+-	for (i = 0; i < 16; i++) {
+-		ret = z2_read_frame(z);
+-		if (ret == -EAGAIN || !gpiod_get_value_cansleep(z->irq_gpio))
+-			break;
+-		bad = ret ? bad + 1 : 0;
+-		/* A chip that reset itself holds the line: no edge would come. */
+-		if (bad == 3) {
+-			WRITE_ONCE(z->running, false);
+-			schedule_delayed_work(&z->restart, 0);
+-			break;
+-		}
++	/* The interrupt is an edge: read until the line is let go. A chip that
++	 * reset itself holds it, and no edge would come. */
++	while (bad < 6) {
++		bad = z2_read_frame(z) ? bad + 1 : 0;
++		if (!gpiod_get_value_cansleep(z->irq_gpio))
++			return IRQ_HANDLED;
+ 	}
++	WRITE_ONCE(z->running, false);
++	schedule_delayed_work(&z->restart, 0);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -476,6 +494,10 @@ static void z2_run(struct z2 *z)
+ 	while (!z2_read_frame(z))
+ 		;
+ 	enable_irq(irq);
++	if (gpiod_get_value_cansleep(z->irq_gpio)) {
++		WRITE_ONCE(z->running, false);
++		schedule_delayed_work(&z->restart, RESTART_DELAY);
++	}
+ }
+ 
+ static void z2_restart(struct work_struct *work)
+@@ -490,11 +512,9 @@ static void z2_restart(struct work_struct *work)
+ 	for (i = 0; i < 3; i++) {
+ 		gpiod_set_value_cansleep(z->reset, 1);
+ 		z2_power(z, false);
+-		msleep(50);
+ 		ret = z2_power(z, true);
+ 		if (ret)
+ 			break;
+-		msleep(20);
+ 		ret = z2_start(z);
+ 		if (!ret) {
+ 			z2_run(z);
+@@ -524,11 +544,12 @@ static int z2_probe(struct spi_device *spi)
+ 	INIT_DELAYED_WORK(&z->restart, z2_restart);
+ 	spi_set_drvdata(spi, z);
+ 
+-	z->supplies[0].supply = "clk32k";
+-	z->supplies[1].supply = "vdd";
+-	ret = devm_regulator_bulk_get(dev, 2, z->supplies);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "supplies\n");
++	z->vdd = devm_regulator_get(dev, "vdd");
++	if (IS_ERR(z->vdd))
++		return dev_err_probe(dev, PTR_ERR(z->vdd), "vdd\n");
++	z->clk32k = devm_regulator_get(dev, "clk32k");
++	if (IS_ERR(z->clk32k))
++		return dev_err_probe(dev, PTR_ERR(z->clk32k), "clk32k\n");
+ 	z->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+ 	if (IS_ERR(z->reset))
+ 		return dev_err_probe(dev, PTR_ERR(z->reset), "reset\n");
+@@ -579,10 +600,14 @@ static int z2_probe(struct spi_device *spi)
+ 	if (ret)
+ 		goto out_fw;
+ 
++	/* The boot loader may have left it on. */
++	ret = z2_power(z, true);
++	if (ret)
++		goto out_fw;
++	z2_power(z, false);
+ 	ret = z2_power(z, true);
+ 	if (ret)
+ 		goto out_fw;
+-	usleep_range(5000, 6000);
+ 	ret = devm_request_threaded_irq(dev, irq, NULL, z2_irq,
+ 					IRQF_TRIGGER_FALLING | IRQF_ONESHOT, "z2f13", z);
+ 	ret = ret ?: z2_start(z);
