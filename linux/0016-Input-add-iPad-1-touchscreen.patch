@@ -1,0 +1,602 @@
+Subject: [PATCH] Input: add the iPad 1 touchscreen
+
+A Zephyr2 digitizer on SPI that is given its firmware and calibration
+at every start, in the sequence of iOS's driver.
+---
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -103,6 +103,16 @@ config TOUCHSCREEN_ADC
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called resistive-adc-touch.ko.
+ 
++config TOUCHSCREEN_APPLE_Z2F13
++	tristate "iPad 1 touchscreen"
++	depends on SPI && OF
++	depends on GPIOLIB || COMPILE_TEST
++	select FW_LOADER
++	help
++	  The Zephyr2 digitizer of the iPad 1. It needs its firmware and the
++	  panel's calibration from the iPad's own iOS, as apple/z2f13.bin and
++	  apple/z2f13-calibration.bin.
++
+ config TOUCHSCREEN_AR1021_I2C
+ 	tristate "Microchip AR1020/1021 i2c touchscreen"
+ 	depends on I2C && OF
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -15,6 +15,7 @@ obj-$(CONFIG_TOUCHSCREEN_AD7879_I2C)	+= ad7879-i2c.o
+ obj-$(CONFIG_TOUCHSCREEN_AD7879_SPI)	+= ad7879-spi.o
+ obj-$(CONFIG_TOUCHSCREEN_ADC)		+= resistive-adc-touch.o
+ obj-$(CONFIG_TOUCHSCREEN_ADS7846)	+= ads7846.o
++obj-$(CONFIG_TOUCHSCREEN_APPLE_Z2F13)	+= apple_z2f13.o
+ obj-$(CONFIG_TOUCHSCREEN_AR1021_I2C)	+= ar1021_i2c.o
+ obj-$(CONFIG_TOUCHSCREEN_ATMEL_MXT)	+= atmel_mxt_ts.o
+ obj-$(CONFIG_TOUCHSCREEN_AUO_PIXCIR)	+= auo-pixcir-ts.o
+diff --git a/drivers/input/touchscreen/apple_z2f13.c b/drivers/input/touchscreen/apple_z2f13.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/input/touchscreen/apple_z2f13.c
+@@ -0,0 +1,561 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The iPad 1's touchscreen: a Zephyr2 digitizer (iOS: "Z2F13,1") on SPI.
++ *
++ * The chip has no firmware of its own. While the download line is asserted
++ * across a reset it runs a boot protocol, HBPP, that takes the firmware, the
++ * panel's calibration and a few register writes, and starts the firmware.
++ * After that it raises its attention line for every frame of touches.
++ *
++ * The firmware and the calibration are Apple's; both come from the iPad's own
++ * iOS as files. The sequence is the one of iOS's AppleMultitouchZ2SPI.
++ *
++ * HBPP words are big-endian, 32-bit ones with their low half first. Frames
++ * and commands of the running firmware are little-endian, ending in the sum
++ * of their bytes.
++ */
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/gpio/consumer.h>
++#include <linux/input.h>
++#include <linux/input/mt.h>
++#include <linux/input/touchscreen.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regulator/consumer.h>
++#include <linux/spi/spi.h>
++#include <linux/unaligned.h>
++
++#define HBPP_IDLE	0x4879
++#define HBPP_ACK_DATA	0x4bc1
++#define HBPP_ACK_WRITE	0x4ad1
++#define HBPP_ACK_CALIB	0x4969
++
++#define Z2_EXEC_ADDR	0x10001800
++#define Z2_CALIB_ADDR	0x1000c000
++#define Z2_VERSION	0x10008ffc
++#define  Z2_VERSION_TUNED	0x5a020028
++#define Z2_CHUNK	0x3f0
++#define Z2_FAMILY	0x13
++#define Z2_MAX_PACKET	4066
++#define Z2_MAX_FRAME	1024
++#define Z2_MAX_TOUCHES	11
++
++#define FRAME_HEADER	24
++#define FRAME_COUNT	16
++#define TOUCH_ID	0
++#define TOUCH_STATE	1
++#define  STATE_MAKE	3
++#define  STATE_TOUCHING	4
++#define TOUCH_X		4
++#define TOUCH_Y		6
++#define TOUCH_MAJOR	12
++#define TOUCH_MINOR	14
++#define TOUCH_SIZE	28
++#define TOUCH_SIZE_LONG	30
++
++struct z2 {
++	struct spi_device *spi;
++	struct input_dev *input;
++	struct touchscreen_properties prop;
++	struct gpio_desc *reset, *download, *irq_gpio;
++	struct regulator_bulk_data supplies[2];
++	struct completion attn;
++	bool running;
++	u8 seq;
++	u8 *tx, *rx;
++};
++
++static u16 z2_sum(const u8 *p, size_t n)
++{
++	u16 sum = 0;
++
++	while (n--)
++		sum += *p++;
++	return sum;
++}
++
++static void z2_put32(u8 *p, u32 v)
++{
++	put_unaligned_be16(v, p);
++	put_unaligned_be16(v >> 16, p + 2);
++}
++
++/* tx to rx, both buffers of the driver's own. */
++static int z2_xfer(struct z2 *z, size_t len)
++{
++	struct spi_transfer t = { .tx_buf = z->tx, .rx_buf = z->rx, .len = len };
++
++	return spi_sync_transfer(z->spi, &t, 1);
++}
++
++static bool z2_wait(struct z2 *z, unsigned int ms)
++{
++	return wait_for_completion_timeout(&z->attn, msecs_to_jiffies(ms));
++}
++
++/* The answer to the last HBPP packet. */
++static int z2_ack(struct z2 *z, u16 want, unsigned int ms)
++{
++	int ret;
++
++	z2_wait(z, ms);
++	put_unaligned_be16(0x1aa1, z->tx);
++	ret = z2_xfer(z, 2);
++	if (ret)
++		return ret;
++	if (get_unaligned_be16(z->rx) == want)
++		return 0;
++	dev_dbg(&z->spi->dev, "ack %04x, not %04x\n", get_unaligned_be16(z->rx), want);
++	return -EPROTO;
++}
++
++/* 0 when the chip waits for a packet. */
++static int z2_status(struct z2 *z)
++{
++	int i, ret;
++
++	put_unaligned_be16(0x1aa1, z->tx);
++	for (i = 2; i < 16; i += 2)
++		put_unaligned_be16(0x18e1, z->tx + i);
++	ret = z2_xfer(z, 16);
++	if (ret)
++		return ret;
++	return get_unaligned_be16(z->rx) == HBPP_IDLE ? 0 : -EAGAIN;
++}
++
++static int z2_read(struct z2 *z, u32 addr, u32 *val)
++{
++	int i, ret;
++
++	put_unaligned_be16(0x1c73, z->tx);
++	z2_put32(z->tx + 2, addr);
++	put_unaligned_be16(z2_sum(z->tx + 2, 4), z->tx + 6);
++	reinit_completion(&z->attn);
++	ret = z2_xfer(z, 8);
++	if (ret)
++		return ret;
++	z2_wait(z, 20);
++	put_unaligned_be16(0x1aa1, z->tx);
++	for (i = 2; i < 8; i += 2)
++		put_unaligned_be16(0x18e1, z->tx + i);
++	ret = z2_xfer(z, 8);
++	if (ret)
++		return ret;
++	*val = get_unaligned_be16(z->rx + 4) << 16 | get_unaligned_be16(z->rx + 2);
++	return 0;
++}
++
++static int z2_write(struct z2 *z, u32 addr, u32 val, u32 mask)
++{
++	int ret;
++
++	put_unaligned_be16(0x1e33, z->tx);
++	z2_put32(z->tx + 2, addr);
++	z2_put32(z->tx + 6, mask);
++	z2_put32(z->tx + 10, val);
++	put_unaligned_be16(z2_sum(z->tx + 2, 12), z->tx + 14);
++	reinit_completion(&z->attn);
++	ret = z2_xfer(z, 16);
++	return ret ?: z2_ack(z, HBPP_ACK_WRITE, 20);
++}
++
++static int z2_load(struct z2 *z, u32 addr, const u8 *data, size_t len)
++{
++	u8 *p = z->tx;
++	size_t n, i;
++	int tries, ret = 0;
++	u32 sum;
++
++	for (; len; data += n, addr += n, len -= n) {
++		n = min_t(size_t, len, Z2_CHUNK);
++		sum = 0;
++		for (tries = 0; tries < 5; tries++) {
++			put_unaligned_be16(0x18e1, p);
++			put_unaligned_be16(0x3001, p + 2);
++			put_unaligned_be16(n / 4, p + 4);
++			z2_put32(p + 6, addr);
++			put_unaligned_be16(z2_sum(p + 4, 6), p + 10);
++			for (i = 0; i < n; i += 4)
++				z2_put32(p + 12 + i, get_unaligned_le32(data + i));
++			sum = 0;
++			for (i = 0; i < n; i++)
++				sum += p[12 + i];
++			z2_put32(p + 12 + n, sum);
++			reinit_completion(&z->attn);
++			ret = z2_xfer(z, n + 16);
++			if (ret)
++				return ret;
++			ret = z2_ack(z, HBPP_ACK_DATA, 200);
++			if (!ret)
++				break;
++		}
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static int z2_calibrate(struct z2 *z)
++{
++	u32 version;
++	int ret;
++
++	ret = z2_read(z, Z2_VERSION, &version);
++	if (ret)
++		return ret;
++	dev_dbg(&z->spi->dev, "version %#x\n", version);
++	if (version != Z2_VERSION_TUNED) {
++		ret = z2_write(z, 0x10001c04, 0x18da, 0x1fff);
++		ret = ret ?: z2_write(z, 0x10001c08, 0x840000, 0xff0000);
++		ret = ret ?: z2_write(z, 0x1000300c, 0x5, 0x85);
++		ret = ret ?: z2_write(z, 0x1000304c, 0x20, 0xffffffff);
++		if (ret)
++			return ret;
++	}
++	put_unaligned_be16(0x1f01, z->tx);
++	reinit_completion(&z->attn);
++	ret = z2_xfer(z, 2);
++	if (ret)
++		return ret;
++	msleep(65);
++	return z2_ack(z, HBPP_ACK_CALIB, 100);
++}
++
++/* A command of the running firmware: 14 bytes and their sum. Its answer
++ * comes during the next one. */
++static int z2_command(struct z2 *z, const u8 *cmd, size_t len)
++{
++	memset(z->tx, 0, 16);
++	memcpy(z->tx, cmd, len);
++	put_unaligned_le16(z2_sum(z->tx, 14), z->tx + 14);
++	return z2_xfer(z, 16);
++}
++
++static int z2_set_report(struct z2 *z, const u8 *cmd, size_t len)
++{
++	static const u8 status[] = { 0xe1 };
++	int ret = z2_command(z, cmd, len);
++
++	return ret ?: z2_command(z, status, sizeof(status));
++}
++
++static int z2_start(struct z2 *z, const struct firmware *fw, const struct firmware *cal)
++{
++	static const u8 info[] = { 0xe2 };
++	static const u8 scan[] = { 0xe4, 0xbf, 4, 0x9f, 0x0b, 0x0b, 0x02 };
++	static const u8 report[] = { 0xe4, 0xaf, 1, 0 };
++	struct device *dev = &z->spi->dev;
++	int ret, i;
++
++	/* One transfer in reset leaves the clock line at its idle level. */
++	gpiod_set_value_cansleep(z->download, 1);
++	memset(z->tx, 0, 4);
++	ret = z2_xfer(z, 4);
++	if (ret)
++		goto out;
++	usleep_range(2000, 2500);
++	reinit_completion(&z->attn);
++	gpiod_set_value_cansleep(z->reset, 0);
++	if (!z2_wait(z, 500)) {
++		dev_err(dev, "no answer to the reset\n");
++		ret = -ENODEV;
++		goto out;
++	}
++
++	/* The first answer is the reset's; the firmware is refused before it
++	 * has been read. */
++	for (i = 0; i < 5; i++) {
++		ret = z2_status(z);
++		if (ret != -EAGAIN)
++			break;
++		msleep(5);
++	}
++	if (ret) {
++		dev_err(dev, "not in its boot protocol: %4ph\n", z->rx);
++		goto out;
++	}
++
++	memcpy(z->tx, fw->data, fw->size);
++	reinit_completion(&z->attn);
++	ret = z2_xfer(z, fw->size);
++	ret = ret ?: z2_ack(z, HBPP_ACK_DATA, 200);
++	if (ret) {
++		dev_err(dev, "firmware refused: %d\n", ret);
++		goto out;
++	}
++	if (cal) {
++		ret = z2_load(z, Z2_CALIB_ADDR, cal->data, cal->size & ~3);
++		if (ret) {
++			dev_err(dev, "calibration refused: %d\n", ret);
++			goto out;
++		}
++	}
++	ret = z2_calibrate(z);
++	if (ret) {
++		dev_err(dev, "clock calibration failed: %d\n", ret);
++		goto out;
++	}
++
++	put_unaligned_be16(0x1d53, z->tx);
++	z2_put32(z->tx + 2, Z2_EXEC_ADDR);
++	z2_put32(z->tx + 6, 1);
++	put_unaligned_be16(z2_sum(z->tx + 2, 8), z->tx + 10);
++	reinit_completion(&z->attn);
++	ret = z2_xfer(z, 12);
++	/* Held any longer, the chip falls back into HBPP. */
++	gpiod_set_value_cansleep(z->download, 0);
++	if (ret)
++		return ret;
++	msleep(40);
++	z2_wait(z, 200);
++
++	for (i = 0; i < 10; i++) {
++		ret = z2_command(z, info, sizeof(info));
++		ret = ret ?: z2_command(z, info, sizeof(info));
++		if (ret)
++			return ret;
++		if (z->rx[0] == 0xe2 && z->rx[1] == Z2_FAMILY)
++			break;
++		msleep(20);
++	}
++	dev_dbg(dev, "device information %16ph\n", z->rx);
++	if (i == 10) {
++		dev_err(dev, "the firmware did not start: %4ph\n", z->rx);
++		return -ENODEV;
++	}
++	for (i = 0; !ret && i < 2; i++) {
++		ret = z2_set_report(z, scan, sizeof(scan));
++		ret = ret ?: z2_set_report(z, report, sizeof(report));
++	}
++	return ret;
++out:
++	gpiod_set_value_cansleep(z->download, 0);
++	return ret;
++}
++
++static void z2_report(struct z2 *z, const u8 *data, size_t len)
++{
++	unsigned int count, size, i, state;
++	const u8 *t;
++	int slot;
++
++	if (len < FRAME_HEADER)
++		return;
++	count = data[FRAME_COUNT];
++	size = count ? (len - FRAME_HEADER) / count : TOUCH_SIZE;
++	if (size < TOUCH_SIZE) {
++		dev_warn_ratelimited(&z->spi->dev, "%u touches in %zu bytes\n", count, len);
++		return;
++	}
++	size = size >= TOUCH_SIZE_LONG ? TOUCH_SIZE_LONG : TOUCH_SIZE;
++	for (i = 0, t = data + FRAME_HEADER; i < count; i++, t += size) {
++		dev_dbg(&z->spi->dev, "touch %*ph\n", size, t);
++		state = t[TOUCH_STATE];
++		if (state != STATE_MAKE && state != STATE_TOUCHING)
++			continue;
++		slot = input_mt_get_slot_by_key(z->input, t[TOUCH_ID]);
++		if (slot < 0)
++			continue;
++		input_mt_slot(z->input, slot);
++		input_mt_report_slot_state(z->input, MT_TOOL_FINGER, true);
++		touchscreen_report_pos(z->input, &z->prop,
++				       max_t(int, 0, (s16)get_unaligned_le16(t + TOUCH_X)),
++				       max_t(int, 0, (s16)get_unaligned_le16(t + TOUCH_Y)), true);
++		input_report_abs(z->input, ABS_MT_TOUCH_MAJOR, get_unaligned_le16(t + TOUCH_MAJOR));
++		input_report_abs(z->input, ABS_MT_TOUCH_MINOR, get_unaligned_le16(t + TOUCH_MINOR));
++	}
++	input_mt_sync_frame(z->input);
++	input_sync(z->input);
++}
++
++/* One frame: ask for its length, then for its data, with a sequence number
++ * that alternates between 1 and 2. -EAGAIN when there is none. */
++static int z2_read_frame(struct z2 *z)
++{
++	unsigned int len, n, tries;
++	u8 *q = z->tx, *r = z->rx;
++	int ret;
++
++	for (tries = 0; tries < 4; tries++) {
++		u8 cmd[] = { 0xeb, z->seq };
++
++		ret = z2_command(z, cmd, sizeof(cmd));
++		if (ret)
++			return ret;
++		if ((r[0] & 0xf0) != 0xe0 || get_unaligned_le16(r + 14) != z2_sum(r, 14))
++			continue;
++		len = get_unaligned_le16(r + 1);
++		if (!len)
++			return -EAGAIN;
++		if (len > Z2_MAX_FRAME)
++			continue;
++
++		n = max(len + 5, 16);
++		memset(q, 0, n);
++		q[0] = 0xeb;
++		q[1] = z->seq;
++		q[2] = 1;
++		put_unaligned_le16(z2_sum(q, 14), q + n - 2);
++		ret = z2_xfer(z, n);
++		if (ret)
++			return ret;
++		len = get_unaligned_le16(r + 2);
++		if ((r[0] != 0xea && r[0] != 0xeb) || r[1] != z->seq ||
++		    z2_sum(r, 5) & 0xff || len < 2 || len + 5 > n ||
++		    z2_sum(r + 5, len - 2) != get_unaligned_le16(r + 3 + len))
++			continue;
++		z->seq ^= 3;
++		z2_report(z, r + 5, len - 2);
++		return 0;
++	}
++	dev_warn_ratelimited(&z->spi->dev, "no good frame: %16ph\n", r);
++	return -EIO;
++}
++
++static irqreturn_t z2_irq(int irq, void *data)
++{
++	struct z2 *z = data;
++	int i;
++
++	if (!READ_ONCE(z->running)) {
++		complete(&z->attn);
++		return IRQ_HANDLED;
++	}
++	/* The interrupt is an edge: read until the line is let go. */
++	for (i = 0; i < 16; i++)
++		if (z2_read_frame(z) == -EAGAIN || !gpiod_get_value_cansleep(z->irq_gpio))
++			break;
++	return IRQ_HANDLED;
++}
++
++static int z2_probe(struct spi_device *spi)
++{
++	struct device *dev = &spi->dev;
++	const struct firmware *fw, *cal = NULL;
++	struct input_dev *input;
++	struct z2 *z;
++	int ret, irq;
++
++	z = devm_kzalloc(dev, sizeof(*z), GFP_KERNEL);
++	if (!z)
++		return -ENOMEM;
++	z->spi = spi;
++	z->seq = 1;
++	init_completion(&z->attn);
++	spi_set_drvdata(spi, z);
++
++	z->supplies[0].supply = "clk32k";
++	z->supplies[1].supply = "vdd";
++	ret = devm_regulator_bulk_get(dev, 2, z->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "supplies\n");
++	z->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(z->reset))
++		return dev_err_probe(dev, PTR_ERR(z->reset), "reset\n");
++	z->download = devm_gpiod_get(dev, "download", GPIOD_OUT_LOW);
++	if (IS_ERR(z->download))
++		return dev_err_probe(dev, PTR_ERR(z->download), "download\n");
++	z->irq_gpio = devm_gpiod_get(dev, "attention", GPIOD_IN);
++	if (IS_ERR(z->irq_gpio))
++		return dev_err_probe(dev, PTR_ERR(z->irq_gpio), "attention\n");
++	irq = gpiod_to_irq(z->irq_gpio);
++	if (irq < 0)
++		return irq;
++
++	ret = request_firmware(&fw, "apple/z2f13.bin", dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "no firmware\n");
++	if (firmware_request_nowarn(&cal, "apple/z2f13-calibration.bin", dev))
++		dev_warn(dev, "no calibration: touches will be less precise\n");
++	z->tx = devm_kzalloc(dev, max_t(size_t, fw->size, Z2_MAX_PACKET), GFP_KERNEL);
++	z->rx = devm_kzalloc(dev, max_t(size_t, fw->size, Z2_MAX_PACKET), GFP_KERNEL);
++	if (!z->tx || !z->rx) {
++		ret = -ENOMEM;
++		goto out_fw;
++	}
++
++	input = devm_input_allocate_device(dev);
++	if (!input) {
++		ret = -ENOMEM;
++		goto out_fw;
++	}
++	z->input = input;
++	input->name = "Apple Z2F13 touchscreen";
++	input->id.bustype = BUS_SPI;
++	input_set_abs_params(input, ABS_MT_POSITION_X, 0, 14745, 0, 0);
++	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, 19660, 0, 0);
++	input_abs_set_res(input, ABS_MT_POSITION_X, 100);
++	input_abs_set_res(input, ABS_MT_POSITION_Y, 100);
++	input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, 65535, 0, 0);
++	input_set_abs_params(input, ABS_MT_TOUCH_MINOR, 0, 65535, 0, 0);
++	touchscreen_parse_properties(input, true, &z->prop);
++	ret = input_mt_init_slots(input, Z2_MAX_TOUCHES, INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
++	if (ret)
++		goto out_fw;
++
++	ret = regulator_bulk_enable(2, z->supplies);
++	if (ret)
++		goto out_fw;
++	usleep_range(5000, 6000);
++	ret = devm_request_threaded_irq(dev, irq, NULL, z2_irq,
++					IRQF_TRIGGER_FALLING | IRQF_ONESHOT, "z2f13", z);
++	ret = ret ?: z2_start(z, fw, cal);
++	ret = ret ?: input_register_device(input);
++	if (ret)
++		goto out_off;
++	WRITE_ONCE(z->running, true);
++	/* A frame that came before the line above left no edge to come. */
++	disable_irq(irq);
++	while (!z2_read_frame(z))
++		;
++	enable_irq(irq);
++	dev_info(dev, "touchscreen started\n");
++	goto out_fw;
++
++out_off:
++	gpiod_set_value_cansleep(z->reset, 1);
++	regulator_bulk_disable(2, z->supplies);
++out_fw:
++	release_firmware(cal);
++	release_firmware(fw);
++	return ret;
++}
++
++static void z2_remove(struct spi_device *spi)
++{
++	struct z2 *z = spi_get_drvdata(spi);
++
++	disable_irq(gpiod_to_irq(z->irq_gpio));
++	gpiod_set_value_cansleep(z->reset, 1);
++	regulator_bulk_disable(2, z->supplies);
++}
++
++static const struct of_device_id z2_match[] = {
++	{ .compatible = "apple,z2f13" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, z2_match);
++
++static const struct spi_device_id z2_id[] = {
++	{ "z2f13" },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, z2_id);
++
++static struct spi_driver z2_driver = {
++	.driver = {
++		.name = "apple_z2f13",
++		.of_match_table = z2_match,
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
++	},
++	.id_table = z2_id,
++	.probe = z2_probe,
++	.remove = z2_remove,
++};
++module_spi_driver(z2_driver);
++
++MODULE_DESCRIPTION("iPad 1 touchscreen");
++MODULE_LICENSE("GPL");

@@ -10,6 +10,10 @@
  */
 /dts-v1/;
 
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
 / {
 	model = "Apple iPad 1 (K48AP)";
 	compatible = "apple,k48ap", "apple,s5l8930x";
@@ -36,18 +40,6 @@
 		 * trampoline copies the initramfs to 0x48000000. */
 		linux,initrd-start = <0>;
 		linux,initrd-end = <0>;
-
-		/* As iBEC programs the display pipe (window 0x89004000: size
-		 * 0x04000300, base 0x5f6fc000, line 0x1000): the panel scans
-		 * 1024-pixel lines along the long side. */
-		framebuffer@4f6fc000 {
-			compatible = "simple-framebuffer";
-			reg = <0x4f6fc000 0x300000>;
-			width = <1024>;
-			height = <768>;
-			stride = <4096>;
-			format = "x8r8g8b8";
-		};
 	};
 
 	/* The Wi-Fi chip's reset, as openiBoot pulses it: low, then high
@@ -76,6 +68,15 @@
 			reg = <0x4f600000 0x000fc000>;
 			no-map;
 		};
+
+		/* frames: the display reads them from contiguous memory */
+		linux,cma {
+			compatible = "shared-dma-pool";
+			size = <0x01800000>;
+			alignment = <0x00400000>;
+			reusable;
+			linux,cma-default;
+		};
 	};
 
 	cpus {
@@ -87,6 +88,12 @@
 			compatible = "arm,cortex-a8";
 			reg = <0>;
 		};
+	};
+
+	clk24m: clock-24m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
 	};
 
 	soc {
@@ -140,6 +147,29 @@
 			reg = <0xbf102020 0x10>;
 		};
 
+		/* As iBEC programs it: layer 0 has 1024x768 pixels of XRGB at
+		 * 0x5f6fc000, another view of 0x4f6fc000. The interrupt is
+		 * iOS's 42, VIC1 line 10. */
+		display@89000000 {
+			compatible = "apple,s5l8930x-display";
+			reg = <0x89000000 0x7000>;
+			interrupt-parent = <&vic1>;
+			interrupts = <10>;
+		};
+
+		/* 22 ports of 8 pins: Apple's 0x1403 is pin 0x14 * 8 + 3. The
+		 * interrupt is iOS's 116, VIC3 line 20. */
+		gpio: gpio@bfa00000 {
+			compatible = "apple,s5l8930x-gpio";
+			reg = <0xbfa00000 0x1000>;
+			interrupt-parent = <&vic3>;
+			interrupts = <20>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
+
 		/* I2C 0: the D1815 PMU (0x74) and charger 0, an LTC4099 (0x09);
 		 * I2C 2: charger 1 (0x09). Clock gates 0x39 and 0x3b, which
 		 * iBoot leaves on. */
@@ -157,6 +187,119 @@
 				gpio-controller;
 				#gpio-cells = <2>;
 			};
+
+			pmu@74 {
+				compatible = "apple,d1815-pmu";
+				reg = <0x74>;
+
+				rtc {
+					compatible = "apple,d1815-rtc";
+					interrupts-extended = <&gpio 13 IRQ_TYPE_EDGE_FALLING>;
+				};
+
+				regulators {
+					compatible = "apple,d1815-regulator";
+
+					touch_vdd: ldo10 {
+						regulator-name = "touch";
+					};
+
+					touch_clk: clk32k {
+						regulator-name = "touch-clk32k";
+					};
+				};
+			};
+
+			/* iBoot leaves it in reset, on pin 0x0300. */
+			compass@1e {
+				compatible = "asahi-kasei,ak8973";
+				reg = <0x1e>;
+				reset-gpios = <&gpio 24 GPIO_ACTIVE_LOW>;
+			};
+
+			/* Pin 5 low mutes the speaker amplifier. The CD3282 at
+			 * 0x39 watches the jack. */
+			codec: codec@4a {
+				compatible = "cirrus,cs42l61";
+				reg = <0x4a>, <0x39>;
+				reg-names = "codec", "headset";
+				clocks = <&audio>;
+				clock-names = "mclk";
+				reset-gpios = <&gpio 14 GPIO_ACTIVE_LOW>;
+				mute-gpios = <&gpio 5 GPIO_ACTIVE_LOW>;
+				#sound-dai-cells = <0>;
+			};
+		};
+
+		/* I2S 0 is the codec's. The codec's 6 MHz clock is PWM timer 0. */
+		audio: audio@84500400 {
+			compatible = "apple,s5l8930x-audio";
+			reg = <0x84500400 0x800>, <0xbf100100 0x10>, <0xbf101010 0x100>,
+			      <0x83500000 0x1000>, <0x87000000 0x26000>;
+			reg-names = "i2s", "nco", "gates", "pwm", "cdma";
+			#clock-cells = <0>;
+			#sound-dai-cells = <0>;
+			apple,audio-codec = <&codec>;
+			apple,dma-channels = <0x1a 4 0x1b 5>;
+			apple,nco-reference-hz = <342000000>;
+		};
+
+		/* The digitizer's; iBoot leaves clock gate 0x2c on. */
+		spi1: spi@82100000 {
+			compatible = "apple,s5l8930x-spi";
+			reg = <0x82100000 0x1000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			cs-gpios = <&gpio 49 GPIO_ACTIVE_LOW>;
+
+			touchscreen@0 {
+				compatible = "apple,z2f13";
+				reg = <0>;
+				spi-max-frequency = <4800000>;
+				spi-cs-setup-delay-ns = <1000000>;
+				spi-cs-hold-delay-ns = <1000000>;
+				spi-cs-inactive-delay-ns = <1000000>;
+				vdd-supply = <&touch_vdd>;
+				clk32k-supply = <&touch_clk>;
+				reset-gpios = <&gpio 20 GPIO_ACTIVE_LOW>;
+				download-gpios = <&gpio 15 GPIO_ACTIVE_LOW>;
+				attention-gpios = <&gpio 21 GPIO_ACTIVE_LOW>;
+				wakeup-source;
+			};
+		};
+
+		/* RTS of UART 3, which iBoot leaves an output held high: the
+		 * chip at the other end then never sends. */
+		uart3_pinctrl: pinmux@bfa00100 {
+			compatible = "pinctrl-single";
+			reg = <0xbfa00100 0x4>;
+			#pinctrl-cells = <1>;
+			pinctrl-single,register-width = <32>;
+			pinctrl-single,function-mask = <0xffff>;
+
+			uart3_rts: uart3-rts-pins {
+				pinctrl-single,pins = <0x0 0x0a30>;
+			};
+		};
+
+		/* The BCM4329's Bluetooth half; clock gate 0x33, on from iBoot. */
+		uart3: serial@82800000 {
+			compatible = "apple,s5l8930x-uart";
+			reg = <0x82800000 0x1000>;
+			interrupts = <25>;
+			clocks = <&clk24m>, <&clk24m>;
+			clock-names = "uart", "clk_uart_baud0";
+			pinctrl-names = "default";
+			pinctrl-0 = <&uart3_rts>;
+
+			bluetooth {
+				compatible = "brcm,bcm4329-bt";
+				shutdown-gpios = <&egpio 0 GPIO_ACTIVE_HIGH>;
+				device-wakeup-gpios = <&gpio 7 GPIO_ACTIVE_HIGH>;
+				max-speed = <1500000>;
+				/* 02:4b:34:38:00:04, next to Wi-Fi's */
+				local-bd-address = [04 00 38 34 4b 02];
+			};
 		};
 
 		i2c2: i2c@83400000 {
@@ -164,6 +307,16 @@
 			reg = <0x83400000 0x1000>;
 			#address-cells = <1>;
 			#size-cells = <0>;
+
+			accelerometer@19 {
+				compatible = "st,lis331dlh-accel";
+				reg = <0x19>;
+			};
+
+			light-sensor@39 {
+				compatible = "amstaos,tsl2581";
+				reg = <0x39>;
+			};
 		};
 
 		/* The backlight's LED driver on the single-wire interface (iOS:
@@ -220,6 +373,68 @@
 			g-rx-fifo-size = <539>;
 			g-np-tx-fifo-size = <16>;
 			g-tx-fifo-size = <64 256 256 256 256 256>;
+		};
+
+		/* The port's switch: USB_CTL, the PHY, clock gates 0x19 and
+		 * 0x1b. */
+		usb-port@bf108000 {
+			compatible = "apple,s5l8930x-usb-port";
+			reg = <0xbf108000 0x4>, <0x86000000 0x100>, <0xbf101074 0x4>,
+			      <0xbf10107c 0x4>;
+			apple,host-phy-tuning = <0x6f3>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges;
+
+			usb@86400000 {
+				compatible = "generic-ehci";
+				reg = <0x86400000 0x10000>;
+				interrupts = <14>;
+			};
+
+			usb@86500000 {
+				compatible = "generic-ohci";
+				reg = <0x86500000 0x10000>;
+				interrupts = <15>;
+			};
+		};
+	};
+
+	/* Pins 0x0000 to 0x0004, all with a pull-up but the switch. */
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		home {
+			label = "Home";
+			gpios = <&gpio 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_HOMEPAGE>;
+			wakeup-source;
+		};
+
+		sleep {
+			label = "Sleep";
+			gpios = <&gpio 1 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_POWER>;
+			wakeup-source;
+		};
+
+		volume-up {
+			label = "Volume Up";
+			gpios = <&gpio 2 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEUP>;
+		};
+
+		volume-down {
+			label = "Volume Down";
+			gpios = <&gpio 3 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEDOWN>;
+		};
+
+		switch {
+			label = "Side Switch";
+			gpios = <&gpio 4 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_ROTATE_LOCK>;
 		};
 	};
 };

@@ -1,0 +1,186 @@
+Subject: [PATCH] rtc: d1815: add the alarm
+
+The chip compares the counter with 0x46-0x49 and pulls its interrupt
+line. The alarm can wake the iPad from sleep.
+---
+diff --git a/drivers/rtc/rtc-d1815.c b/drivers/rtc/rtc-d1815.c
+--- a/drivers/rtc/rtc-d1815.c
++++ b/drivers/rtc/rtc-d1815.c
+@@ -6,13 +6,31 @@
+  * keeps the difference to UTC in four of the chip's scratch registers,
+  * 0x84-0x87, and this driver uses the same ones, so both systems agree on
+  * the time. Both values are little-endian.
++ *
++ * The alarm compares 0x46-0x49 with the counter. Its event is a bit of 0x05.
++ * The chip's interrupt line is low while one of the events in 0x01-0x06 is
++ * pending and not masked in 0x0c-0x11; reading an event clears it. The alarm is
++ * the only event Linux uses.
+  */
++#include <linux/interrupt.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_wakeirq.h>
+ #include <linux/regmap.h>
+ #include <linux/rtc.h>
+ 
++#define D1815_EVENTS	0x01
++#define D1815_MASKS	0x0c
++#define D1815_NR_EVENTS	6
++#define ALARM_EVENTS	4		/* 0x05, masked in 0x10 */
++#define EVENT_ALARM	BIT(0)
++#define D1815_ALARM	0x46
++#define D1815_ALARM_CTL	0x4a
++#define ALARM_OFF	0x01
++#define ALARM_ON	0x41
++#define ALARM_ENABLED	BIT(6)
++#define ALARM_FIRED	BIT(1)
+ #define D1815_COUNTER	0x4c
+ #define D1815_OFFSET	0x84
+ 
+@@ -83,15 +101,119 @@ static int d1815_set_time(struct device *dev, struct rtc_time *tm)
+ 	return 0;
+ }
+ 
++static int d1815_alarm_irq_enable(struct device *dev, unsigned int enabled)
++{
++	return regmap_write(dev_get_drvdata(dev), D1815_ALARM_CTL,
++			    enabled ? ALARM_ON : ALARM_OFF);
++}
++
++static int d1815_read_alarm(struct device *dev, struct rtc_wkalrm *alarm)
++{
++	struct regmap *map = dev_get_drvdata(dev);
++	unsigned int ctl;
++	u32 at, offset;
++	int ret;
++
++	ret = d1815_read_u32(map, D1815_OFFSET, &offset);
++	if (!ret)
++		ret = d1815_read_u32(map, D1815_ALARM, &at);
++	if (!ret)
++		ret = regmap_read(map, D1815_ALARM_CTL, &ctl);
++	if (ret)
++		return ret;
++	rtc_time64_to_tm((time64_t)offset + at, &alarm->time);
++	alarm->enabled = !!(ctl & ALARM_ENABLED);
++	alarm->pending = !!(ctl & ALARM_FIRED);
++	return 0;
++}
++
++/*
++ * Reading an event clears it. The interrupt is an edge, and any event left
++ * unread holds the line low and hides the next: read until none is left.
++ */
++static int d1815_clear_events(struct regmap *map, bool *alarm)
++{
++	u8 events[D1815_NR_EVENTS], masks[D1815_NR_EVENTS];
++	int i, ret, tries;
++	bool more;
++
++	*alarm = false;
++	for (tries = 0; tries < 8; tries++) {
++		ret = regmap_bulk_read(map, D1815_EVENTS, events, sizeof(events));
++		if (!ret)
++			ret = regmap_bulk_read(map, D1815_MASKS, masks, sizeof(masks));
++		if (ret)
++			return ret;
++		*alarm |= events[ALARM_EVENTS] & EVENT_ALARM;
++		for (i = 0, more = false; i < D1815_NR_EVENTS; i++)
++			more |= events[i] & ~masks[i];
++		if (!more)
++			break;
++	}
++	return 0;
++}
++
++static int d1815_set_alarm(struct device *dev, struct rtc_wkalrm *alarm)
++{
++	struct regmap *map = dev_get_drvdata(dev);
++	bool fired;
++	u32 at, offset;
++	int i, ret;
++
++	ret = d1815_read_u32(map, D1815_OFFSET, &offset);
++	if (!ret)
++		ret = d1815_alarm_irq_enable(dev, 0);
++	if (!ret)
++		ret = d1815_clear_events(map, &fired);
++	at = rtc_tm_to_time64(&alarm->time) - offset;
++	for (i = 0; !ret && i < 4; i++)
++		ret = regmap_write(map, D1815_ALARM + i, at >> (8 * i) & 0xff);
++	return ret ?: d1815_alarm_irq_enable(dev, alarm->enabled);
++}
++
++static irqreturn_t d1815_irq(int irq, void *data)
++{
++	struct rtc_device *rtc = data;
++	struct regmap *map = dev_get_drvdata(rtc->dev.parent);
++	bool fired;
++
++	if (d1815_clear_events(map, &fired))
++		return IRQ_NONE;
++	if (fired) {
++		d1815_alarm_irq_enable(rtc->dev.parent, 0);
++		rtc_update_irq(rtc, 1, RTC_AF | RTC_IRQF);
++	}
++	return IRQ_HANDLED;
++}
++
++/* Leaves the interrupt line high: iOS's last alarm off, its events read. */
++static int d1815_events_init(struct regmap *map)
++{
++	unsigned int event;
++	int i, ret;
++
++	ret = regmap_write(map, D1815_ALARM_CTL, ALARM_OFF);
++	for (i = 0; !ret && i < D1815_NR_EVENTS; i++)
++		ret = regmap_write(map, D1815_MASKS + i,
++				   i == ALARM_EVENTS ? 0xff & ~EVENT_ALARM : 0xff);
++	for (i = 0; !ret && i < D1815_NR_EVENTS; i++)
++		ret = regmap_read(map, D1815_EVENTS + i, &event);
++	return ret;
++}
++
+ static const struct rtc_class_ops d1815_rtc_ops = {
+ 	.read_time = d1815_read_time,
+ 	.set_time = d1815_set_time,
++	.read_alarm = d1815_read_alarm,
++	.set_alarm = d1815_set_alarm,
++	.alarm_irq_enable = d1815_alarm_irq_enable,
+ };
+ 
+ static int d1815_probe(struct platform_device *pdev)
+ {
+ 	struct regmap *map = dev_get_regmap(pdev->dev.parent, NULL);
+ 	struct rtc_device *rtc;
++	int irq, ret;
+ 
+ 	if (!map)
+ 		return -ENODEV;
+@@ -102,7 +224,24 @@ static int d1815_probe(struct platform_device *pdev)
+ 		return PTR_ERR(rtc);
+ 	rtc->ops = &d1815_rtc_ops;
+ 	rtc->range_max = U32_MAX;
+-	clear_bit(RTC_FEATURE_ALARM, rtc->features);
++
++	irq = platform_get_irq_optional(pdev, 0);
++	if (irq == -EPROBE_DEFER)
++		return irq;
++	if (irq > 0) {
++		ret = d1815_events_init(map);
++		if (!ret)
++			ret = devm_request_threaded_irq(&pdev->dev, irq, NULL, d1815_irq,
++							IRQF_ONESHOT, "d1815", rtc);
++		if (ret)
++			return ret;
++		device_init_wakeup(&pdev->dev, true);
++		ret = dev_pm_set_wake_irq(&pdev->dev, irq);
++		if (ret)
++			return ret;
++	} else {
++		clear_bit(RTC_FEATURE_ALARM, rtc->features);
++	}
+ 	return devm_rtc_register_device(rtc);
+ }
+ 

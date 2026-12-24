@@ -195,14 +195,24 @@ Checked on two iPad1,1 (16 GB, iOS 5.1.1):
 | Firmware upload (`mix upload`) into the other slot, its trial start and validation | yes |
 | Revert of an upgrade that does not validate | not yet checked on a device |
 | Shrinking Data and adding "Nerves" from iOS | yes, on an iPad with its original partitions |
-| Touch, GPU, audio, Bluetooth, cameras | no |
+| Screen through DRM (`/dev/dri/card0`): page flips at 60 Hz, no acceleration | yes |
+| Touchscreen, with Apple's firmware and the iPad's calibration copied from iOS | starts and restarts by itself; not yet checked with fingers |
+| Speakers and microphone (ALSA) | yes |
+| Headphone jack, headset microphone and button | simulated only |
+| Bluetooth adapter (`hci0`), with Apple's firmware copied from iOS | starts; pairing not tried, and no Bluetooth stack is included |
+| Accelerometer, compass, light sensor (IIO), clock, buttons | yes; buttons not pressed yet |
+| CPU at 500 MHz or 1 GHz by load | yes |
+| USB host, through `/sys/class/usb_role` | the controllers start; no device tried |
+| Sleep | not yet |
+| GPU, video decoder, dock video output, 3G and GPS | no |
 | Starting without iOS | no |
 
 ## Development
 
 `scripts/test` runs on the computer: the partition planner (on real tables
 when `GPT_FIXTURE_DIR` points at captures), the firmware environment editor,
-slot selection, the Wi-Fi firmware region, the whole install–upgrade–revert
+slot selection, the firmware region, the search for Apple's
+Bluetooth firmware, the whole install–upgrade–revert
 sequence on a disk image made by `fwup`, the package writer, the derivation
 of Apple's files (when the IPSW is cached), and, when ARM emulation is
 available, the initramfs's own scripts with the hardware mocked.

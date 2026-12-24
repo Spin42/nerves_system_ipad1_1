@@ -1,0 +1,28 @@
+Subject: [PATCH] nbd: survive a system sleep
+
+The freezer interrupts the NBD_DO_IT caller like a signal does, and the
+device lost its connection. The iPad 1's root is on one.
+---
+diff --git a/drivers/block/nbd.c b/drivers/block/nbd.c
+--- a/drivers/block/nbd.c
++++ b/drivers/block/nbd.c
+@@ -37,6 +37,7 @@
+ #include <linux/kthread.h>
+ #include <linux/types.h>
+ #include <linux/debugfs.h>
++#include <linux/freezer.h>
+ #include <linux/blk-mq.h>
+ 
+ #include <linux/uaccess.h>
+@@ -1468,8 +1469,9 @@ static int nbd_start_device_ioctl(struct nbd_device *nbd)
+ 	if (max_part)
+ 		set_bit(GD_NEED_PART_SCAN, &nbd->disk->state);
+ 	mutex_unlock(&nbd->config_lock);
+-	ret = wait_event_interruptible(config->recv_wq,
+-					 atomic_read(&config->recv_threads) == 0);
++	/* freezable: a system sleep must not end the connection like a signal */
++	ret = wait_event_freezable(config->recv_wq,
++				   atomic_read(&config->recv_threads) == 0);
+ 	if (ret) {
+ 		sock_shutdown(nbd);
+ 		nbd_clear_que(nbd);

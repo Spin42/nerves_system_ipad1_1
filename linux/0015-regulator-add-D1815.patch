@@ -1,0 +1,131 @@
+Subject: [PATCH] regulator: add the iPad 1 PMU's touchscreen supplies
+
+The digitizer's 3.0 V supply and its 32 kHz clock.
+---
+diff --git a/drivers/regulator/Kconfig b/drivers/regulator/Kconfig
+--- a/drivers/regulator/Kconfig
++++ b/drivers/regulator/Kconfig
+@@ -303,6 +303,14 @@ config REGULATOR_CROS_EC
+ 	  This driver can also be built as a module. If so, the module
+ 	  will be called cros-ec-regulator.
+ 
++config REGULATOR_D1815
++	tristate "iPad 1 PMU supplies"
++	depends on I2C && OF
++	select MFD_SIMPLE_MFD_I2C
++	help
++	  The supply and the 32 kHz clock of the iPad 1's touchscreen, switched
++	  by its power management chip.
++
+ config REGULATOR_DA903X
+ 	tristate "Dialog Semiconductor DA9030/DA9034 regulators"
+ 	depends on PMIC_DA903X
+diff --git a/drivers/regulator/Makefile b/drivers/regulator/Makefile
+--- a/drivers/regulator/Makefile
++++ b/drivers/regulator/Makefile
+@@ -37,6 +37,7 @@ obj-$(CONFIG_REGULATOR_BD71828) += bd71828-regulator.o
+ obj-$(CONFIG_REGULATOR_BD718XX) += bd718x7-regulator.o
+ obj-$(CONFIG_REGULATOR_BD9571MWV) += bd9571mwv-regulator.o
+ obj-$(CONFIG_REGULATOR_BD957XMUF) += bd9576-regulator.o
++obj-$(CONFIG_REGULATOR_D1815)	+= d1815-regulator.o
+ obj-$(CONFIG_REGULATOR_DA903X)	+= da903x-regulator.o
+ obj-$(CONFIG_REGULATOR_BD96801) += bd96801-regulator.o
+ obj-$(CONFIG_REGULATOR_DA9052)	+= da9052-regulator.o
+diff --git a/drivers/regulator/d1815-regulator.c b/drivers/regulator/d1815-regulator.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/regulator/d1815-regulator.c
+@@ -0,0 +1,93 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Supplies of the iPad 1's power management chip (iOS: pmu,d1815) that Linux
++ * switches. iBoot sets the voltages.
++ *
++ *   ldo10   the digitizer's, 3.0 V: voltage in 0x27, enable in 0x15
++ *   clk32k  the digitizer's 32 kHz clock: the chip's GPIO 0, whose register
++ *           0x50 selects in bits 5-7 what the pin puts out
++ */
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/regulator/driver.h>
++#include <linux/regulator/of_regulator.h>
++
++static const struct regulator_ops d1815_ldo_ops = {
++	.enable = regulator_enable_regmap,
++	.disable = regulator_disable_regmap,
++	.is_enabled = regulator_is_enabled_regmap,
++	.list_voltage = regulator_list_voltage_linear,
++	.get_voltage_sel = regulator_get_voltage_sel_regmap,
++};
++
++static const struct regulator_ops d1815_switch_ops = {
++	.enable = regulator_enable_regmap,
++	.disable = regulator_disable_regmap,
++	.is_enabled = regulator_is_enabled_regmap,
++};
++
++static const struct regulator_desc d1815_regulators[] = {
++	{
++		.name = "ldo10",
++		.of_match = "ldo10",
++		.id = 0,
++		.ops = &d1815_ldo_ops,
++		.type = REGULATOR_VOLTAGE,
++		.owner = THIS_MODULE,
++		.min_uV = 1700000,
++		.uV_step = 50000,
++		.n_voltages = 32,
++		.vsel_reg = 0x27,
++		.vsel_mask = 0x1f,
++		.enable_reg = 0x15,
++		.enable_mask = 0x10,
++		.enable_time = 5000,
++	}, {
++		.name = "clk32k",
++		.of_match = "clk32k",
++		.id = 1,
++		.ops = &d1815_switch_ops,
++		.type = REGULATOR_VOLTAGE,
++		.owner = THIS_MODULE,
++		.enable_reg = 0x50,
++		.enable_mask = 0x40,
++	},
++};
++
++static int d1815_regulator_probe(struct platform_device *pdev)
++{
++	struct regulator_config config = { .dev = &pdev->dev };
++	struct regulator_dev *rdev;
++	int i;
++
++	config.regmap = dev_get_regmap(pdev->dev.parent, NULL);
++	if (!config.regmap)
++		return -ENODEV;
++	for (i = 0; i < ARRAY_SIZE(d1815_regulators); i++) {
++		rdev = devm_regulator_register(&pdev->dev, &d1815_regulators[i], &config);
++		if (IS_ERR(rdev))
++			return dev_err_probe(&pdev->dev, PTR_ERR(rdev), "%s\n",
++					     d1815_regulators[i].name);
++	}
++	return 0;
++}
++
++static const struct of_device_id d1815_regulator_match[] = {
++	{ .compatible = "apple,d1815-regulator" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, d1815_regulator_match);
++
++static struct platform_driver d1815_regulator_driver = {
++	.driver = {
++		.name = "d1815-regulator",
++		.of_match_table = d1815_regulator_match,
++	},
++	.probe = d1815_regulator_probe,
++};
++module_platform_driver(d1815_regulator_driver);
++
++MODULE_DESCRIPTION("iPad 1 PMU supplies");
++MODULE_LICENSE("GPL");

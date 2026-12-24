@@ -1,0 +1,66 @@
+Subject: [PATCH] Input: apple_z2f13: wake the system on a touch
+
+The chip stays on in sleep, and its attention line is the wake
+interrupt where the device tree has wakeup-source.
+---
+diff --git a/drivers/input/touchscreen/apple_z2f13.c b/drivers/input/touchscreen/apple_z2f13.c
+--- a/drivers/input/touchscreen/apple_z2f13.c
++++ b/drivers/input/touchscreen/apple_z2f13.c
+@@ -24,6 +24,9 @@
+ #include <linux/interrupt.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/pm.h>
++#include <linux/pm_wakeirq.h>
++#include <linux/property.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/spi/spi.h>
+ #include <linux/unaligned.h>
+@@ -512,6 +515,10 @@ static int z2_probe(struct spi_device *spi)
+ 	while (!z2_read_frame(z))
+ 		;
+ 	enable_irq(irq);
++	/* A touch wakes the system; power/wakeup in sysfs turns that off. */
++	device_init_wakeup(dev, device_property_read_bool(dev, "wakeup-source"));
++	if (dev_pm_set_wake_irq(dev, irq))
++		dev_warn(dev, "a touch cannot wake the system\n");
+ 	dev_info(dev, "touchscreen started\n");
+ 	goto out_fw;
+ 
+@@ -524,10 +531,28 @@ static int z2_probe(struct spi_device *spi)
+ 	return ret;
+ }
+ 
++/* The chip stays on in sleep. A frame left unread would hide a touch's edge. */
++static int z2_drain(struct device *dev)
++{
++	struct z2 *z = dev_get_drvdata(dev);
++	int irq = gpiod_to_irq(z->irq_gpio);
++	int i;
++
++	disable_irq(irq);
++	for (i = 0; i < 16 && gpiod_get_value_cansleep(z->irq_gpio); i++)
++		z2_read_frame(z);
++	enable_irq(irq);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(z2_pm, z2_drain, z2_drain);
++
+ static void z2_remove(struct spi_device *spi)
+ {
+ 	struct z2 *z = spi_get_drvdata(spi);
+ 
++	dev_pm_clear_wake_irq(&spi->dev);
++	device_init_wakeup(&spi->dev, false);
+ 	disable_irq(gpiod_to_irq(z->irq_gpio));
+ 	gpiod_set_value_cansleep(z->reset, 1);
+ 	regulator_bulk_disable(2, z->supplies);
+@@ -549,6 +574,7 @@ static struct spi_driver z2_driver = {
+ 	.driver = {
+ 		.name = "apple_z2f13",
+ 		.of_match_table = z2_match,
++		.pm = pm_sleep_ptr(&z2_pm),
+ 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 	},
+ 	.id_table = z2_id,

@@ -1,0 +1,191 @@
+Subject: [PATCH] usb: roles: add the Apple S5L8930X dock port
+
+The iPad 1's dock port has one PHY and two controllers: the DesignWare
+device controller and an EHCI with an OHCI companion. Bit 0 of USB_CTL
+chooses, and the PHY takes other tuning values in host mode.
+---
+diff --git a/drivers/usb/roles/Kconfig b/drivers/usb/roles/Kconfig
+--- a/drivers/usb/roles/Kconfig
++++ b/drivers/usb/roles/Kconfig
+@@ -26,4 +26,11 @@ config USB_ROLES_INTEL_XHCI
+ 	  To compile the driver as a module, choose M here: the module will
+ 	  be called intel-xhci-usb-role-switch.
+ 
++config USB_ROLES_APPLE_S5L8930X
++	bool "Apple S5L8930X (A4) dock port"
++	depends on USB_ROLE_SWITCH=y && OF && (CLKSRC_S5L8930X || COMPILE_TEST)
++	help
++	  Switches the dock port of the iPad 1 between its device controller
++	  and its EHCI and OHCI host controllers.
++
+ endif # USB_ROLE_SWITCH
+diff --git a/drivers/usb/roles/Makefile b/drivers/usb/roles/Makefile
+--- a/drivers/usb/roles/Makefile
++++ b/drivers/usb/roles/Makefile
+@@ -3,3 +3,4 @@
+ obj-$(CONFIG_USB_ROLE_SWITCH)		+= roles.o
+ roles-y					:= class.o
+ obj-$(CONFIG_USB_ROLES_INTEL_XHCI)	+= intel-xhci-usb-role-switch.o
++obj-$(CONFIG_USB_ROLES_APPLE_S5L8930X)	+= apple-s5l8930x.o
+diff --git a/drivers/usb/roles/apple-s5l8930x.c b/drivers/usb/roles/apple-s5l8930x.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/usb/roles/apple-s5l8930x.c
+@@ -0,0 +1,157 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The dock port of the Apple S5L8930X (A4): one high-speed PHY, switched
++ * between the DesignWare device controller and an EHCI with an OHCI companion
++ * by bit 0 of USB_CTL.  In host mode the PHY takes other tuning values.
++ *
++ * The host controllers are the child nodes of this one and exist only in host
++ * mode.  The device controller does not notice the switch: disconnect its UDC
++ * before host mode and connect it after (sbin/usb-role does both).
++ */
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/property.h>
++#include <linux/usb/role.h>
++
++#define USB_CTL_HOST	BIT(0)
++#define PHY_TUNE	0x44
++#define GATE_ON		0xf
++
++struct s5l_usb {
++	struct device *dev;
++	void __iomem *ctl, *phy, *gates[2];
++	struct usb_role_switch *sw;
++	struct mutex lock;
++	enum usb_role role;
++	u32 device_tune, host_tune;
++};
++
++static void s5l_usb_gates(struct s5l_usb *u, bool on)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(u->gates); i++) {
++		u32 v = readl(u->gates[i]) & ~GATE_ON;
++
++		writel(on ? v | GATE_ON : v, u->gates[i]);
++	}
++	usleep_range(1000, 2000);
++}
++
++static int s5l_usb_set(struct usb_role_switch *sw, enum usb_role role)
++{
++	struct s5l_usb *u = usb_role_switch_get_drvdata(sw);
++	bool host = role == USB_ROLE_HOST;
++	int ret = 0;
++
++	mutex_lock(&u->lock);
++	if (host == (u->role == USB_ROLE_HOST))
++		goto out;
++	if (host) {
++		s5l_usb_gates(u, true);
++		writel(readl(u->ctl) | USB_CTL_HOST, u->ctl);
++		writel(u->host_tune, u->phy + PHY_TUNE);
++		usleep_range(10000, 20000);
++		ret = of_platform_populate(u->dev->of_node, NULL, NULL, u->dev);
++	}
++	if (!host || ret) {
++		of_platform_depopulate(u->dev);
++		writel(u->device_tune, u->phy + PHY_TUNE);
++		writel(readl(u->ctl) & ~USB_CTL_HOST, u->ctl);
++		s5l_usb_gates(u, false);
++	}
++	if (!ret)
++		u->role = host ? USB_ROLE_HOST : USB_ROLE_DEVICE;
++out:
++	mutex_unlock(&u->lock);
++	return ret;
++}
++
++static enum usb_role s5l_usb_get(struct usb_role_switch *sw)
++{
++	struct s5l_usb *u = usb_role_switch_get_drvdata(sw);
++
++	return u->role;
++}
++
++static int s5l_usb_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct usb_role_switch_desc desc = {
++		.fwnode = dev_fwnode(dev),
++		.set = s5l_usb_set,
++		.get = s5l_usb_get,
++		.allow_userspace_control = true,
++	};
++	struct s5l_usb *u;
++	struct resource *res;
++	unsigned int i;
++	int ret;
++
++	u = devm_kzalloc(dev, sizeof(*u), GFP_KERNEL);
++	if (!u)
++		return -ENOMEM;
++	u->dev = dev;
++	u->role = USB_ROLE_DEVICE;
++	mutex_init(&u->lock);
++	u->ctl = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(u->ctl))
++		return PTR_ERR(u->ctl);
++	/* the PHY and the gates' block are shared with other drivers */
++	for (i = 0; i < 1 + ARRAY_SIZE(u->gates); i++) {
++		void __iomem *p;
++
++		res = platform_get_resource(pdev, IORESOURCE_MEM, 1 + i);
++		if (!res)
++			return -EINVAL;
++		p = devm_ioremap(dev, res->start, resource_size(res));
++		if (!p)
++			return -ENOMEM;
++		if (i)
++			u->gates[i - 1] = p;
++		else
++			u->phy = p;
++	}
++	ret = device_property_read_u32(dev, "apple,host-phy-tuning", &u->host_tune);
++	if (ret)
++		return dev_err_probe(dev, ret, "no apple,host-phy-tuning\n");
++	u->device_tune = readl(u->phy + PHY_TUNE);
++
++	desc.driver_data = u;
++	u->sw = usb_role_switch_register(dev, &desc);
++	if (IS_ERR(u->sw))
++		return PTR_ERR(u->sw);
++	platform_set_drvdata(pdev, u);
++	return 0;
++}
++
++static void s5l_usb_remove(struct platform_device *pdev)
++{
++	struct s5l_usb *u = platform_get_drvdata(pdev);
++
++	s5l_usb_set(u->sw, USB_ROLE_DEVICE);
++	usb_role_switch_unregister(u->sw);
++}
++
++static const struct of_device_id s5l_usb_of_match[] = {
++	{ .compatible = "apple,s5l8930x-usb-port" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, s5l_usb_of_match);
++
++static struct platform_driver s5l_usb_driver = {
++	.driver = {
++		.name = "s5l8930x-usb-port",
++		.of_match_table = s5l_usb_of_match,
++	},
++	.probe = s5l_usb_probe,
++	.remove = s5l_usb_remove,
++};
++module_platform_driver(s5l_usb_driver);
++
++MODULE_DESCRIPTION("Apple S5L8930X USB port role switch");
++MODULE_LICENSE("GPL");

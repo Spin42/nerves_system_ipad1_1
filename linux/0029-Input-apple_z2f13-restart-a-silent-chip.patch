@@ -1,0 +1,188 @@
+Subject: [PATCH] Input: apple_z2f13 - restart a chip that stopped answering
+
+The iPad 1's touch controller was seen to reset itself: it then answers
+with zeros and holds its interrupt line. No edge comes after that, and
+touches stayed lost until the next start.
+---
+diff --git a/drivers/input/touchscreen/apple_z2f13.c b/drivers/input/touchscreen/apple_z2f13.c
+--- a/drivers/input/touchscreen/apple_z2f13.c
++++ b/drivers/input/touchscreen/apple_z2f13.c
+@@ -29,7 +29,9 @@
+ #include <linux/property.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/spi/spi.h>
++#include <linux/string.h>
+ #include <linux/unaligned.h>
++#include <linux/workqueue.h>
+ 
+ #define HBPP_IDLE	0x4879
+ #define HBPP_ACK_DATA	0x4bc1
+@@ -66,6 +68,9 @@ struct z2 {
+ 	struct gpio_desc *reset, *download, *irq_gpio;
+ 	struct regulator_bulk_data supplies[2];
+ 	struct completion attn;
++	struct work_struct restart;
++	const u8 *fw, *cal;
++	size_t fw_size, cal_size;
+ 	bool running;
+ 	u8 seq;
+ 	u8 *tx, *rx;
+@@ -245,7 +250,7 @@ static int z2_set_report(struct z2 *z, const u8 *cmd, size_t len)
+ 	return ret ?: z2_command(z, status, sizeof(status));
+ }
+ 
+-static int z2_start(struct z2 *z, const struct firmware *fw, const struct firmware *cal)
++static int z2_start(struct z2 *z)
+ {
+ 	static const u8 info[] = { 0xe2 };
+ 	static const u8 scan[] = { 0xe4, 0xbf, 4, 0x9f, 0x0b, 0x0b, 0x02 };
+@@ -281,16 +286,16 @@ static int z2_start(struct z2 *z, const struct firmware *fw, const struct firmwa
+ 		goto out;
+ 	}
+ 
+-	memcpy(z->tx, fw->data, fw->size);
++	memcpy(z->tx, z->fw, z->fw_size);
+ 	reinit_completion(&z->attn);
+-	ret = z2_xfer(z, fw->size);
++	ret = z2_xfer(z, z->fw_size);
+ 	ret = ret ?: z2_ack(z, HBPP_ACK_DATA, 200);
+ 	if (ret) {
+ 		dev_err(dev, "firmware refused: %d\n", ret);
+ 		goto out;
+ 	}
+-	if (cal) {
+-		ret = z2_load(z, Z2_CALIB_ADDR, cal->data, cal->size & ~3);
++	if (z->cal) {
++		ret = z2_load(z, Z2_CALIB_ADDR, z->cal, z->cal_size & ~3);
+ 		if (ret) {
+ 			dev_err(dev, "calibration refused: %d\n", ret);
+ 			goto out;
+@@ -421,19 +426,64 @@ static int z2_read_frame(struct z2 *z)
+ static irqreturn_t z2_irq(int irq, void *data)
+ {
+ 	struct z2 *z = data;
+-	int i;
++	int i, ret, bad = 0;
+ 
+ 	if (!READ_ONCE(z->running)) {
+ 		complete(&z->attn);
+ 		return IRQ_HANDLED;
+ 	}
+ 	/* The interrupt is an edge: read until the line is let go. */
+-	for (i = 0; i < 16; i++)
+-		if (z2_read_frame(z) == -EAGAIN || !gpiod_get_value_cansleep(z->irq_gpio))
++	for (i = 0; i < 16; i++) {
++		ret = z2_read_frame(z);
++		if (ret == -EAGAIN || !gpiod_get_value_cansleep(z->irq_gpio))
++			break;
++		bad = ret ? bad + 1 : 0;
++		/* A chip that reset itself holds the line: no edge would come. */
++		if (bad == 3) {
++			WRITE_ONCE(z->running, false);
++			schedule_work(&z->restart);
+ 			break;
++		}
++	}
+ 	return IRQ_HANDLED;
+ }
+ 
++/* Takes frames from now on. One that came before left no edge to come. */
++static void z2_run(struct z2 *z)
++{
++	int irq = gpiod_to_irq(z->irq_gpio);
++
++	z->seq = 1;
++	WRITE_ONCE(z->running, true);
++	disable_irq(irq);
++	while (!z2_read_frame(z))
++		;
++	enable_irq(irq);
++}
++
++static void z2_restart(struct work_struct *work)
++{
++	struct z2 *z = container_of(work, struct z2, restart);
++	int i, ret = 0;
++
++	dev_warn(&z->spi->dev, "the chip stopped answering: restarting it\n");
++	synchronize_irq(gpiod_to_irq(z->irq_gpio));
++	input_mt_sync_frame(z->input);
++	input_sync(z->input);
++	for (i = 0; i < 3; i++) {
++		gpiod_set_value_cansleep(z->reset, 1);
++		msleep(20);
++		ret = z2_start(z);
++		if (!ret) {
++			z2_run(z);
++			dev_info(&z->spi->dev, "touchscreen restarted\n");
++			return;
++		}
++	}
++	gpiod_set_value_cansleep(z->reset, 1);
++	dev_err(&z->spi->dev, "the chip does not start again: %d\n", ret);
++}
++
+ static int z2_probe(struct spi_device *spi)
+ {
+ 	struct device *dev = &spi->dev;
+@@ -448,6 +498,7 @@ static int z2_probe(struct spi_device *spi)
+ 	z->spi = spi;
+ 	z->seq = 1;
+ 	init_completion(&z->attn);
++	INIT_WORK(&z->restart, z2_restart);
+ 	spi_set_drvdata(spi, z);
+ 
+ 	z->supplies[0].supply = "clk32k";
+@@ -475,7 +526,13 @@ static int z2_probe(struct spi_device *spi)
+ 		dev_warn(dev, "no calibration: touches will be less precise\n");
+ 	z->tx = devm_kzalloc(dev, max_t(size_t, fw->size, Z2_MAX_PACKET), GFP_KERNEL);
+ 	z->rx = devm_kzalloc(dev, max_t(size_t, fw->size, Z2_MAX_PACKET), GFP_KERNEL);
+-	if (!z->tx || !z->rx) {
++	z->fw = devm_kmemdup(dev, fw->data, fw->size, GFP_KERNEL);
++	z->fw_size = fw->size;
++	if (cal) {
++		z->cal = devm_kmemdup(dev, cal->data, cal->size, GFP_KERNEL);
++		z->cal_size = cal->size;
++	}
++	if (!z->tx || !z->rx || !z->fw || (cal && !z->cal)) {
+ 		ret = -ENOMEM;
+ 		goto out_fw;
+ 	}
+@@ -505,16 +562,11 @@ static int z2_probe(struct spi_device *spi)
+ 	usleep_range(5000, 6000);
+ 	ret = devm_request_threaded_irq(dev, irq, NULL, z2_irq,
+ 					IRQF_TRIGGER_FALLING | IRQF_ONESHOT, "z2f13", z);
+-	ret = ret ?: z2_start(z, fw, cal);
++	ret = ret ?: z2_start(z);
+ 	ret = ret ?: input_register_device(input);
+ 	if (ret)
+ 		goto out_off;
+-	WRITE_ONCE(z->running, true);
+-	/* A frame that came before the line above left no edge to come. */
+-	disable_irq(irq);
+-	while (!z2_read_frame(z))
+-		;
+-	enable_irq(irq);
++	z2_run(z);
+ 	/* A touch wakes the system; power/wakeup in sysfs turns that off. */
+ 	device_init_wakeup(dev, device_property_read_bool(dev, "wakeup-source"));
+ 	if (dev_pm_set_wake_irq(dev, irq))
+@@ -538,8 +590,9 @@ static int z2_drain(struct device *dev)
+ 	int irq = gpiod_to_irq(z->irq_gpio);
+ 	int i;
+ 
++	flush_work(&z->restart);
+ 	disable_irq(irq);
+-	for (i = 0; i < 16 && gpiod_get_value_cansleep(z->irq_gpio); i++)
++	for (i = 0; z->running && i < 16 && gpiod_get_value_cansleep(z->irq_gpio); i++)
+ 		z2_read_frame(z);
+ 	enable_irq(irq);
+ 	return 0;
+@@ -554,6 +607,7 @@ static void z2_remove(struct spi_device *spi)
+ 	dev_pm_clear_wake_irq(&spi->dev);
+ 	device_init_wakeup(&spi->dev, false);
+ 	disable_irq(gpiod_to_irq(z->irq_gpio));
++	cancel_work_sync(&z->restart);
+ 	gpiod_set_value_cansleep(z->reset, 1);
+ 	regulator_bulk_disable(2, z->supplies);
+ }

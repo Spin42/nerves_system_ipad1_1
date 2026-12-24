@@ -1,0 +1,176 @@
+Subject: [PATCH] rtc: add the clock of the iPad 1's D1815 PMU
+
+The PMU's seconds counter, with the offset to UTC in the scratch
+registers where iOS keeps it. The chip's drivers share its registers
+through simple-mfd-i2c.
+---
+diff --git a/drivers/mfd/simple-mfd-i2c.c b/drivers/mfd/simple-mfd-i2c.c
+--- a/drivers/mfd/simple-mfd-i2c.c
++++ b/drivers/mfd/simple-mfd-i2c.c
+@@ -84,6 +84,7 @@ static const struct simple_mfd_data maxim_max5970 = {
+ };
+ 
+ static const struct of_device_id simple_mfd_i2c_of_match[] = {
++	{ .compatible = "apple,d1815-pmu" },
+ 	{ .compatible = "kontron,sl28cpld" },
+ 	{ .compatible = "silergy,sy7636a", .data = &silergy_sy7636a},
+ 	{ .compatible = "maxim,max5970", .data = &maxim_max5970},
+diff --git a/drivers/rtc/Kconfig b/drivers/rtc/Kconfig
+--- a/drivers/rtc/Kconfig
++++ b/drivers/rtc/Kconfig
+@@ -386,6 +386,14 @@ config RTC_DRV_MAX31335
+ 	  This driver can also be built as a module. If so, the module
+ 	  will be called rtc-max31335.
+ 
++config RTC_DRV_D1815
++	tristate "iPad 1 PMU real-time clock"
++	depends on I2C
++	select MFD_SIMPLE_MFD_I2C
++	help
++	  The clock in the iPad 1's power management chip, read with the UTC
++	  offset that iOS keeps in the chip.
++
+ config RTC_DRV_MAX77686
+ 	tristate "Maxim MAX77686"
+ 	depends on MFD_MAX77686 || MFD_MAX77620 || MFD_MAX77714 || COMPILE_TEST
+diff --git a/drivers/rtc/Makefile b/drivers/rtc/Makefile
+--- a/drivers/rtc/Makefile
++++ b/drivers/rtc/Makefile
+@@ -42,6 +42,7 @@ obj-$(CONFIG_RTC_DRV_CADENCE)	+= rtc-cadence.o
+ obj-$(CONFIG_RTC_DRV_CMOS)	+= rtc-cmos.o
+ obj-$(CONFIG_RTC_DRV_CPCAP)	+= rtc-cpcap.o
+ obj-$(CONFIG_RTC_DRV_CROS_EC)	+= rtc-cros-ec.o
++obj-$(CONFIG_RTC_DRV_D1815)	+= rtc-d1815.o
+ obj-$(CONFIG_RTC_DRV_DA9052)	+= rtc-da9052.o
+ obj-$(CONFIG_RTC_DRV_DA9055)	+= rtc-da9055.o
+ obj-$(CONFIG_RTC_DRV_DA9063)	+= rtc-da9063.o
+diff --git a/drivers/rtc/rtc-d1815.c b/drivers/rtc/rtc-d1815.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/rtc/rtc-d1815.c
+@@ -0,0 +1,125 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The clock in the iPad 1's power management chip (iOS: pmu,d1815).
++ *
++ * The chip counts seconds in 0x4c-0x4f and never has its counter set. iOS
++ * keeps the difference to UTC in four of the chip's scratch registers,
++ * 0x84-0x87, and this driver uses the same ones, so both systems agree on
++ * the time. Both values are little-endian.
++ */
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/rtc.h>
++
++#define D1815_COUNTER	0x4c
++#define D1815_OFFSET	0x84
++
++static int d1815_read_u32(struct regmap *map, u8 reg, u32 *val)
++{
++	unsigned int byte;
++	int i, ret;
++
++	*val = 0;
++	for (i = 0; i < 4; i++) {
++		ret = regmap_read(map, reg + i, &byte);
++		if (ret)
++			return ret;
++		*val |= byte << (8 * i);
++	}
++	return 0;
++}
++
++/* The bytes are read one by one: read again until none of them moved. */
++static int d1815_read_counter(struct regmap *map, u32 *val)
++{
++	u32 again;
++	int i, ret;
++
++	ret = d1815_read_u32(map, D1815_COUNTER, val);
++	for (i = 0; !ret && i < 5; i++) {
++		ret = d1815_read_u32(map, D1815_COUNTER, &again);
++		if (!ret && again == *val)
++			return 0;
++		*val = again;
++	}
++	return ret ?: -EIO;
++}
++
++static int d1815_read_time(struct device *dev, struct rtc_time *tm)
++{
++	struct regmap *map = dev_get_drvdata(dev);
++	u32 counter, offset;
++	int ret;
++
++	ret = d1815_read_u32(map, D1815_OFFSET, &offset);
++	if (!ret)
++		ret = d1815_read_counter(map, &counter);
++	if (ret)
++		return ret;
++	if (!offset)
++		return -EINVAL;
++	rtc_time64_to_tm((time64_t)offset + counter, tm);
++	return 0;
++}
++
++static int d1815_set_time(struct device *dev, struct rtc_time *tm)
++{
++	struct regmap *map = dev_get_drvdata(dev);
++	u32 counter;
++	u32 offset;
++	int i, ret;
++
++	ret = d1815_read_counter(map, &counter);
++	if (ret)
++		return ret;
++	offset = rtc_tm_to_time64(tm) - counter;
++	for (i = 0; i < 4; i++) {
++		ret = regmap_write(map, D1815_OFFSET + i, offset >> (8 * i) & 0xff);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static const struct rtc_class_ops d1815_rtc_ops = {
++	.read_time = d1815_read_time,
++	.set_time = d1815_set_time,
++};
++
++static int d1815_probe(struct platform_device *pdev)
++{
++	struct regmap *map = dev_get_regmap(pdev->dev.parent, NULL);
++	struct rtc_device *rtc;
++
++	if (!map)
++		return -ENODEV;
++	platform_set_drvdata(pdev, map);
++
++	rtc = devm_rtc_allocate_device(&pdev->dev);
++	if (IS_ERR(rtc))
++		return PTR_ERR(rtc);
++	rtc->ops = &d1815_rtc_ops;
++	rtc->range_max = U32_MAX;
++	clear_bit(RTC_FEATURE_ALARM, rtc->features);
++	return devm_rtc_register_device(rtc);
++}
++
++static const struct of_device_id d1815_match[] = {
++	{ .compatible = "apple,d1815-rtc" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, d1815_match);
++
++static struct platform_driver d1815_driver = {
++	.driver = {
++		.name = "rtc-d1815",
++		.of_match_table = d1815_match,
++	},
++	.probe = d1815_probe,
++};
++module_platform_driver(d1815_driver);
++
++MODULE_DESCRIPTION("iPad 1 PMU real-time clock");
++MODULE_LICENSE("GPL");

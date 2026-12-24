@@ -1,0 +1,33 @@
+Subject: [PATCH] Bluetooth: btbcm: know the BCM4329B1's placeholder address
+
+Apple's firmware for the iPad 1 reports the same address on every iPad.
+---
+diff --git a/drivers/bluetooth/btbcm.c b/drivers/bluetooth/btbcm.c
+--- a/drivers/bluetooth/btbcm.c
++++ b/drivers/bluetooth/btbcm.c
+@@ -31,6 +31,7 @@
+ #define BDADDR_BCM4334B0 (&(bdaddr_t) {{0x00, 0x00, 0x00, 0xb0, 0x34, 0x43}})
+ #define BDADDR_BCM4345C5 (&(bdaddr_t) {{0xac, 0x1f, 0x00, 0xc5, 0x45, 0x43}})
+ #define BDADDR_BCM43341B (&(bdaddr_t) {{0xac, 0x1f, 0x00, 0x1b, 0x34, 0x43}})
++#define BDADDR_BCM4329B1 (&(bdaddr_t) {{0xaa, 0xaa, 0x0a, 0xb1, 0x29, 0x43}})
+ 
+ #define BCM_FW_NAME_LEN			64
+ #define BCM_FW_NAME_COUNT_MAX		4
+@@ -112,6 +113,9 @@ int btbcm_check_bdaddr(struct hci_dev *hdev)
+ 	 * The address 43:24:B3:00:00:00 indicates a BCM4324B3 controller
+ 	 * with waiting for configuration state.
+ 	 *
++	 * The address 43:29:B1:0A:AA:AA indicates a BCM4329B1 controller
++	 * with Apple's patchram (iPad 1) and no configured address.
++	 *
+ 	 * The address 43:30:B1:00:00:00 indicates a BCM4330B1 controller
+ 	 * with waiting for configuration state.
+ 	 *
+@@ -125,6 +129,7 @@ int btbcm_check_bdaddr(struct hci_dev *hdev)
+ 	    !bacmp(&bda->bdaddr, BDADDR_BCM20702A1) ||
+ 	    !bacmp(&bda->bdaddr, BDADDR_BCM2076B1) ||
+ 	    !bacmp(&bda->bdaddr, BDADDR_BCM4324B3) ||
++	    !bacmp(&bda->bdaddr, BDADDR_BCM4329B1) ||
+ 	    !bacmp(&bda->bdaddr, BDADDR_BCM4330B1) ||
+ 	    !bacmp(&bda->bdaddr, BDADDR_BCM4334B0) ||
+ 	    !bacmp(&bda->bdaddr, BDADDR_BCM4345C5) ||

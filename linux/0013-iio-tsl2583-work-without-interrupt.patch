@@ -1,0 +1,64 @@
+Subject: [PATCH] iio: tsl2583: work with a TSL2581 and an adapter without byte writes
+
+The TSL2581 flags new data only as valid while its interrupt is off,
+and the A4's I2C controller cannot send the one byte that clears the
+interrupt.
+---
+diff --git a/drivers/iio/light/tsl2583.c b/drivers/iio/light/tsl2583.c
+--- a/drivers/iio/light/tsl2583.c
++++ b/drivers/iio/light/tsl2583.c
+@@ -169,7 +169,7 @@ static int tsl2583_get_lux(struct iio_dev *indio_dev)
+ 	u8 buf[5];
+ 	struct tsl2583_lux *p;
+ 	struct tsl2583_chip *chip = iio_priv(indio_dev);
+-	int i, ret;
++	int i, ret, status;
+ 
+ 	ret = i2c_smbus_read_byte_data(chip->client, TSL2583_CMD_REG);
+ 	if (ret < 0) {
+@@ -178,8 +178,12 @@ static int tsl2583_get_lux(struct iio_dev *indio_dev)
+ 		goto done;
+ 	}
+ 
+-	/* is data new & valid */
+-	if (!(ret & TSL2583_STA_ADC_INTR)) {
++	/*
++	 * Is data new & valid? The TSL2581 raises ADC_INTR only with its
++	 * interrupt enabled, which this driver does not use.
++	 */
++	status = ret;
++	if (!(status & (TSL2583_STA_ADC_INTR | TSL2583_STA_ADC_VALID))) {
+ 		dev_err(&chip->client->dev, "%s: data not valid; returning last value\n",
+ 			__func__);
+ 		ret = chip->als_cur_info.lux; /* return LAST VALUE */
+@@ -199,13 +203,24 @@ static int tsl2583_get_lux(struct iio_dev *indio_dev)
+ 	}
+ 
+ 	/*
+-	 * Clear the pending interrupt status bit on the chip to allow the next
+-	 * integration cycle to start. This has to be done even though this
+-	 * driver currently does not support interrupts.
++	 * Clear the pending interrupt status bit, if it is set, on the chip to
++	 * allow the next integration cycle to start. This has to be done even
++	 * though this driver currently does not support interrupts.
+ 	 */
+-	ret = i2c_smbus_write_byte(chip->client,
+-				   (TSL2583_CMD_REG | TSL2583_CMD_SPL_FN |
+-				    TSL2583_CMD_ALS_INT_CLR));
++	if (status & TSL2583_STA_ADC_INTR) {
++		u8 clear = TSL2583_CMD_REG | TSL2583_CMD_SPL_FN | TSL2583_CMD_ALS_INT_CLR;
++
++		/*
++		 * Some adapters cannot send a byte alone. The chip takes a
++		 * second one as the control register's value.
++		 */
++		if (i2c_check_functionality(chip->client->adapter, I2C_FUNC_SMBUS_WRITE_BYTE))
++			ret = i2c_smbus_write_byte(chip->client, clear);
++		else
++			ret = i2c_smbus_write_byte_data(chip->client, clear,
++							TSL2583_CNTL_PWR_ON |
++							TSL2583_CNTL_ADC_ENBL);
++	}
+ 	if (ret < 0) {
+ 		dev_err(&chip->client->dev, "%s: failed to clear the interrupt bit\n",
+ 			__func__);

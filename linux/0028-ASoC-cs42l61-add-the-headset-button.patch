@@ -1,0 +1,186 @@
+Subject: [PATCH] ASoC: cs42l61: add the headset button
+
+After a plug the CD3282 looks for a microphone, as iOS has it do. With
+one, watch the button that shorts it: report a headset and the
+play/pause key.
+---
+diff --git a/sound/soc/codecs/cs42l61.c b/sound/soc/codecs/cs42l61.c
+--- a/sound/soc/codecs/cs42l61.c
++++ b/sound/soc/codecs/cs42l61.c
+@@ -22,7 +22,9 @@
+  * The jack is watched by a separate chip, the CD3282, whose register 0x0c has
+  * bit 3 set while a plug is in, also with the codec off.  Its interrupt goes to
+  * the PMU, so it is polled.  A plug moves playback to the headphones, and
+- * back to the speakers when it comes out.
++ * back to the speakers when it comes out.  The CD3282 then looks for a
++ * microphone; with one, it is set to watch the headset's button, and register
++ * 0x0d collects presses and releases until it is read.
+  */
+ 
+ #include <linux/clk.h>
+@@ -30,6 +32,7 @@
+ #include <linux/bitmap.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
++#include <linux/input.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/workqueue.h>
+@@ -46,10 +49,20 @@
+ #define MIC_MAX		0x10c
+ #define MIC_START	0xf4	/* +20 dB */
+ 
++#define CD3282_MODE	0x00
++#define CD3282_CONTROL	0x01
++#define CD3282_BUTTONS	0x36
++#define CD3282_BIAS	0x02
++#define CD3282_SENSE	0x03
++#define CD3282_EVENTS	0x0d
++#define CD3282_PRESSED	BIT(6)
++#define CD3282_RELEASED	BIT(7)
+ #define CD3282_STATUS	0x0c
++#define CD3282_MIC	BIT(1)
+ #define CD3282_PLUG	BIT(3)
+ #define JACK_POLL_MS	500
+ #define JACK_SETTLE_MS	200	/* a change counts when it is read twice */
++#define BUTTON_POLL_MS	50
+ 
+ struct step {
+ 	u8 reg, mask, val;
+@@ -74,7 +87,8 @@ struct cs42l61 {
+ 	struct snd_soc_component *component;
+ 	struct snd_soc_jack jack;
+ 	struct delayed_work jack_work;
+-	bool plug, plug_seen;
++	bool plug, plug_seen, mic_plug, button;
++	unsigned int button_polls;
+ };
+ 
+ static const struct step init_1[] = {
+@@ -595,11 +609,84 @@ static const struct snd_soc_dapm_route cs42l61_routes[] = {
+ 
+ /* --- the jack --------------------------------------------------------------- */
+ 
++struct cd3282_mode {
++	u8 mode, bias, sense;
++};
++
++static const struct cd3282_mode cd3282_off = { 0x01, 0x40, 0x7a };
++static const struct cd3282_mode cd3282_detect_1 = { 0x25, 0x40, 0x7a };
++static const struct cd3282_mode cd3282_detect_2 = { 0x32, 0x40, 0x7e };
++static const struct cd3282_mode cd3282_button = { 0x37, 0x46, 0x7e };
++
++static void cd3282_set(struct i2c_client *chip, const struct cd3282_mode *m)
++{
++	i2c_smbus_write_byte_data(chip, CD3282_BIAS, m->bias & ~0x06);
++	i2c_smbus_write_byte_data(chip, CD3282_SENSE, m->sense);
++	i2c_smbus_write_byte_data(chip, CD3282_MODE, m->mode);
++	msleep(10);
++	i2c_smbus_write_byte_data(chip, CD3282_BIAS, m->bias);
++}
++
++/* Returns whether the plug has a microphone, and then watches its button. */
++static bool cd3282_plugged(struct i2c_client *chip)
++{
++	int v;
++
++	cd3282_set(chip, &cd3282_detect_1);
++	cd3282_set(chip, &cd3282_detect_2);
++	v = i2c_smbus_read_byte_data(chip, CD3282_STATUS);
++	if (v < 0 || !(v & CD3282_MIC)) {
++		cd3282_set(chip, &cd3282_off);
++		return false;
++	}
++	/* right after the detection the chip can miss this write */
++	for (v = 0; v < 5; v++) {
++		i2c_smbus_write_byte_data(chip, CD3282_CONTROL, CD3282_BUTTONS);
++		if (i2c_smbus_read_byte_data(chip, CD3282_CONTROL) == CD3282_BUTTONS)
++			break;
++		msleep(10);
++	}
++	cd3282_set(chip, &cd3282_button);
++	/* the detection leaves events of its own */
++	i2c_smbus_read_byte_data(chip, CD3282_EVENTS);
++	return true;
++}
++
++static void cs42l61_button(struct cs42l61 *c, bool pressed)
++{
++	if (pressed == c->button)
++		return;
++	c->button = pressed;
++	snd_soc_jack_report(&c->jack, pressed ? SND_JACK_BTN_0 : 0, SND_JACK_BTN_0);
++}
++
++static void cs42l61_read_button(struct cs42l61 *c)
++{
++	int v = i2c_smbus_read_byte_data(c->headset, CD3282_EVENTS);
++
++	if (v < 0)
++		return;
++	if (v & CD3282_PRESSED)
++		cs42l61_button(c, true);
++	if (v & CD3282_RELEASED)
++		cs42l61_button(c, false);
++}
++
+ static void cs42l61_jack_work(struct work_struct *work)
+ {
+ 	struct cs42l61 *c = container_of(work, struct cs42l61, jack_work.work);
+-	int v = i2c_smbus_read_byte_data(c->headset, CD3282_STATUS), wait = JACK_POLL_MS;
+-	bool plug = v & CD3282_PLUG;
++	int v, wait = JACK_POLL_MS;
++	bool plug;
++
++	if (c->mic_plug) {
++		cs42l61_read_button(c);
++		if (++c->button_polls % (JACK_POLL_MS / BUTTON_POLL_MS)) {
++			wait = BUTTON_POLL_MS;
++			goto again;
++		}
++	}
++	v = i2c_smbus_read_byte_data(c->headset, CD3282_STATUS);
++	plug = v & CD3282_PLUG;
+ 
+ 	if (v >= 0 && plug != c->plug) {
+ 		if (plug != c->plug_seen) {
+@@ -609,12 +696,23 @@ static void cs42l61_jack_work(struct work_struct *work)
+ 			if (cs42l61_set_hp(c, plug) > 0)
+ 				snd_soc_component_notify_control(c->component,
+ 								 "Headphone Playback Switch");
+-			snd_soc_jack_report(&c->jack, plug ? SND_JACK_HEADPHONE : 0,
+-					    SND_JACK_HEADPHONE);
++			if (plug) {
++				c->mic_plug = cd3282_plugged(c->headset);
++			} else if (c->mic_plug) {
++				cs42l61_button(c, false);
++				cd3282_set(c->headset, &cd3282_off);
++				c->mic_plug = false;
++			}
++			snd_soc_jack_report(&c->jack, !plug ? 0 : c->mic_plug ?
++					    SND_JACK_HEADSET : SND_JACK_HEADPHONE,
++					    SND_JACK_HEADSET);
+ 		}
+ 	}
+ 	if (v >= 0)
+ 		c->plug_seen = plug;
++	if (c->mic_plug)
++		wait = min(wait, BUTTON_POLL_MS);
++again:
+ 	queue_delayed_work(system_power_efficient_wq, &c->jack_work, msecs_to_jiffies(wait));
+ }
+ 
+@@ -626,10 +724,11 @@ static int cs42l61_component_probe(struct snd_soc_component *component)
+ 	c->component = component;
+ 	if (!c->headset)
+ 		return 0;
+-	ret = snd_soc_card_jack_new(component->card, "Headphone Jack", SND_JACK_HEADPHONE,
+-				    &c->jack);
++	ret = snd_soc_card_jack_new(component->card, "Headphone Jack",
++				    SND_JACK_HEADSET | SND_JACK_BTN_0, &c->jack);
+ 	if (ret)
+ 		return ret;
++	snd_jack_set_key(c->jack.jack, SND_JACK_BTN_0, KEY_PLAYPAUSE);
+ 	queue_delayed_work(system_power_efficient_wq, &c->jack_work, 0);
+ 	return 0;
+ }

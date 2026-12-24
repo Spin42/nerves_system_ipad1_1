@@ -1,0 +1,168 @@
+Subject: [PATCH] ASoC: cs42l61: watch the headphone jack
+
+The CD3282 next to the codec shows a plug in register 0x0c, bit 3. Poll
+it twice a second, move playback between the speakers and the
+headphones, and report the jack to userspace.
+---
+diff --git a/sound/soc/codecs/cs42l61.c b/sound/soc/codecs/cs42l61.c
+--- a/sound/soc/codecs/cs42l61.c
++++ b/sound/soc/codecs/cs42l61.c
+@@ -18,6 +18,11 @@
+  *
+  * iOS opens an output at the volume it last had; here every start sequence
+  * writes the volume that is set before the amplifier is unmuted.
++ *
++ * The jack is watched by a separate chip, the CD3282, whose register 0x0c has
++ * bit 3 set while a plug is in, also with the codec off.  Its interrupt goes to
++ * the PMU, so it is polled.  A plug moves playback to the headphones, and
++ * back to the speakers when it comes out.
+  */
+ 
+ #include <linux/clk.h>
+@@ -27,6 +32,8 @@
+ #include <linux/i2c.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/workqueue.h>
++#include <sound/jack.h>
+ #include <sound/pcm_params.h>
+ #include <sound/soc.h>
+ #include <sound/tlv.h>
+@@ -39,6 +46,11 @@
+ #define MIC_MAX		0x10c
+ #define MIC_START	0xf4	/* +20 dB */
+ 
++#define CD3282_STATUS	0x0c
++#define CD3282_PLUG	BIT(3)
++#define JACK_POLL_MS	500
++#define JACK_SETTLE_MS	200	/* a change counts when it is read twice */
++
+ struct step {
+ 	u8 reg, mask, val;
+ };
+@@ -58,6 +70,11 @@ struct cs42l61 {
+ 	unsigned int speaker, headphone[2], mic;
+ 	u8 regs[128];			/* what they were set to since the reset */
+ 	DECLARE_BITMAP(known, 128);
++	struct i2c_client *headset;	/* the CD3282, if the board has one */
++	struct snd_soc_component *component;
++	struct snd_soc_jack jack;
++	struct delayed_work jack_work;
++	bool plug, plug_seen;
+ };
+ 
+ static const struct step init_1[] = {
+@@ -403,10 +420,9 @@ static int cs42l61_hp_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uc
+ 	return 0;
+ }
+ 
+-static int cs42l61_hp_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uc)
++static int cs42l61_set_hp(struct cs42l61 *c, bool on)
+ {
+-	struct cs42l61 *c = snd_soc_component_get_drvdata(snd_kcontrol_chip(kc));
+-	bool on = uc->value.integer.value[0], playing;
++	bool playing;
+ 	int ret = 0;
+ 
+ 	mutex_lock(&c->lock);
+@@ -424,6 +440,12 @@ static int cs42l61_hp_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uc
+ 	return ret ?: 1;
+ }
+ 
++static int cs42l61_hp_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uc)
++{
++	return cs42l61_set_hp(snd_soc_component_get_drvdata(snd_kcontrol_chip(kc)),
++			      uc->value.integer.value[0]);
++}
++
+ static const char * const cs42l61_sources[] = { "Internal Mic", "Headset Mic" };
+ static SOC_ENUM_SINGLE_EXT_DECL(cs42l61_source, cs42l61_sources);
+ 
+@@ -571,7 +593,58 @@ static const struct snd_soc_dapm_route cs42l61_routes[] = {
+ 	{ "TX", NULL, "MIC" },
+ };
+ 
++/* --- the jack --------------------------------------------------------------- */
++
++static void cs42l61_jack_work(struct work_struct *work)
++{
++	struct cs42l61 *c = container_of(work, struct cs42l61, jack_work.work);
++	int v = i2c_smbus_read_byte_data(c->headset, CD3282_STATUS), wait = JACK_POLL_MS;
++	bool plug = v & CD3282_PLUG;
++
++	if (v >= 0 && plug != c->plug) {
++		if (plug != c->plug_seen) {
++			wait = JACK_SETTLE_MS;
++		} else {
++			c->plug = plug;
++			if (cs42l61_set_hp(c, plug) > 0)
++				snd_soc_component_notify_control(c->component,
++								 "Headphone Playback Switch");
++			snd_soc_jack_report(&c->jack, plug ? SND_JACK_HEADPHONE : 0,
++					    SND_JACK_HEADPHONE);
++		}
++	}
++	if (v >= 0)
++		c->plug_seen = plug;
++	queue_delayed_work(system_power_efficient_wq, &c->jack_work, msecs_to_jiffies(wait));
++}
++
++static int cs42l61_component_probe(struct snd_soc_component *component)
++{
++	struct cs42l61 *c = snd_soc_component_get_drvdata(component);
++	int ret;
++
++	c->component = component;
++	if (!c->headset)
++		return 0;
++	ret = snd_soc_card_jack_new(component->card, "Headphone Jack", SND_JACK_HEADPHONE,
++				    &c->jack);
++	if (ret)
++		return ret;
++	queue_delayed_work(system_power_efficient_wq, &c->jack_work, 0);
++	return 0;
++}
++
++static void cs42l61_component_remove(struct snd_soc_component *component)
++{
++	struct cs42l61 *c = snd_soc_component_get_drvdata(component);
++
++	if (c->headset)
++		cancel_delayed_work_sync(&c->jack_work);
++}
++
+ static const struct snd_soc_component_driver cs42l61_component = {
++	.probe = cs42l61_component_probe,
++	.remove = cs42l61_component_remove,
+ 	.controls = cs42l61_controls,
+ 	.num_controls = ARRAY_SIZE(cs42l61_controls),
+ 	.dapm_widgets = cs42l61_widgets,
+@@ -598,6 +671,7 @@ static int cs42l61_probe(struct i2c_client *i2c)
+ 	c->headphone[0] = c->headphone[1] = HP_START;
+ 	c->mic = MIC_START;
+ 	mutex_init(&c->lock);
++	INIT_DELAYED_WORK(&c->jack_work, cs42l61_jack_work);
+ 	i2c_set_clientdata(i2c, c);
+ 
+ 	c->mute = devm_gpiod_get(dev, "mute", GPIOD_OUT_HIGH);
+@@ -624,6 +698,12 @@ static int cs42l61_probe(struct i2c_client *i2c)
+ 		return dev_err_probe(dev, -ENODEV, "not a CS42L61: ID %x %x %x\n",
+ 				     id[0], id[1], id[2]);
+ 
++	if (of_property_match_string(dev->of_node, "reg-names", "headset") >= 0) {
++		c->headset = devm_i2c_new_dummy_device(dev, i2c->adapter, 0x39);
++		if (IS_ERR(c->headset))
++			return dev_err_probe(dev, PTR_ERR(c->headset), "no headset chip\n");
++	}
++
+ 	return devm_snd_soc_register_component(dev, &cs42l61_component, &cs42l61_dai, 1);
+ }
+ 
+@@ -632,6 +712,7 @@ static void cs42l61_shutdown(struct i2c_client *i2c)
+ {
+ 	struct cs42l61 *c = i2c_get_clientdata(i2c);
+ 
++	cancel_delayed_work_sync(&c->jack_work);
+ 	gpiod_set_value_cansleep(c->mute, 1);
+ 	gpiod_set_value_cansleep(c->reset, 1);
+ }

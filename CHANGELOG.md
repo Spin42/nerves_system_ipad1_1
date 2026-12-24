@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+* New hardware: touchscreen, sound, Bluetooth, accelerometer, compass, light
+  sensor, clock, buttons, headphone jack, CPU speed by load and USB host.
+  The touchscreen and Bluetooth need the new launcher package: run
+  `mix ipad1.prepare` and `mix ipad1.install` again
+* The screen is a DRM device with page flips; `/dev/fb0` is still there
 * On a computer's USB port the battery no longer drains: the screen starts at
   half its range and the charger takes 500 mA (`ipad1-power`)
 * Flash reads go through the DMA controller and its AES engine, on both buses

@@ -1,0 +1,265 @@
+Subject: [PATCH] iio: magnetometer: add the AK8973 compass
+
+The iPad 1's. Its offset converters centre each axis before a reading
+leaves the 8-bit range.
+---
+diff --git a/drivers/iio/magnetometer/Kconfig b/drivers/iio/magnetometer/Kconfig
+--- a/drivers/iio/magnetometer/Kconfig
++++ b/drivers/iio/magnetometer/Kconfig
+@@ -20,6 +20,12 @@ config AF8133J
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called af8133j.
+ 
++config AK8973
++	tristate "Asahi Kasei AK8973 3-Axis Magnetometer"
++	depends on I2C
++	help
++	  The AKM AK8973 compass of the iPad 1 and phones of its time.
++
+ config AK8974
+ 	tristate "Asahi Kasei AK8974 3-Axis Magnetometer"
+ 	depends on I2C
+diff --git a/drivers/iio/magnetometer/Makefile b/drivers/iio/magnetometer/Makefile
+--- a/drivers/iio/magnetometer/Makefile
++++ b/drivers/iio/magnetometer/Makefile
+@@ -5,6 +5,7 @@
+ 
+ # When adding new entries keep the list in alphabetical order
+ obj-$(CONFIG_AF8133J)	+= af8133j.o
++obj-$(CONFIG_AK8973)	+= ak8973.o
+ obj-$(CONFIG_AK8974)	+= ak8974.o
+ obj-$(CONFIG_AK8975)	+= ak8975.o
+ obj-$(CONFIG_BMC150_MAGN) += bmc150_magn.o
+diff --git a/drivers/iio/magnetometer/ak8973.c b/drivers/iio/magnetometer/ak8973.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/iio/magnetometer/ak8973.c
+@@ -0,0 +1,228 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * AKM AK8973 3-axis compass, as in the iPad 1.
++ *
++ * A measurement is started by writing the mode register and takes about
++ * 12 ms; the three fields then read as 8-bit values around 128, a window far
++ * smaller than the field of the magnets around the chip in the iPad. An
++ * offset DAC per axis moves the window, and this driver moves it whenever a
++ * reading leaves it. A raw value is the field with the offset added back, so
++ * it does not jump when the window moves.
++ *
++ * The gains start from the factory values in the EEPROM. An axis whose field
++ * is beyond the DAC's reach gets a lower gain, and its raw values are scaled
++ * back to the factory one.
++ */
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/iio/iio.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++
++#define AK8973_ST	0xc0
++#define  AK8973_ST_INT	BIT(0)
++#define AK8973_H1X	0xc2
++#define AK8973_MS1	0xe0
++#define  MS1_MEASURE	0x00
++#define  MS1_EEPROM	0x02
++#define  MS1_POWER_DOWN	0x03
++#define AK8973_HXDA	0xe1
++#define AK8973_HXGA	0xe4
++#define AK8973_EHXGA	0x66
++#define  AK8973_GAIN	GENMASK(3, 0)
++
++/* Measured on an iPad 1: one DAC step in thousandths of a count, and what a
++ * gain step multiplies the field by, in thousandths. */
++#define AK8973_DAC_STEP	16600
++#define AK8973_GAIN_STEP 1048
++#define AK8973_DAC_MAX	127
++
++struct ak8973 {
++	struct i2c_client *client;
++	struct mutex lock;
++	int offset[3];
++	u8 factory_gain[3];
++	u8 gain[3];
++};
++
++static int ak8973_sample(struct ak8973 *ak, int axis)
++{
++	int i, ret;
++
++	ret = i2c_smbus_write_byte_data(ak->client, AK8973_MS1, MS1_MEASURE);
++	if (ret)
++		return ret;
++	for (i = 0; i < 10; i++) {
++		usleep_range(5000, 6000);
++		ret = i2c_smbus_read_byte_data(ak->client, AK8973_ST);
++		if (ret < 0)
++			return ret;
++		if (ret & AK8973_ST_INT)
++			return i2c_smbus_read_byte_data(ak->client, AK8973_H1X + axis);
++	}
++	return -ETIMEDOUT;
++}
++
++/* The DAC register is a sign and a magnitude; positive lowers the reading. */
++static int ak8973_set_offset(struct ak8973 *ak, int axis, int offset)
++{
++	ak->offset[axis] = offset;
++	return i2c_smbus_write_byte_data(ak->client, AK8973_HXDA + axis,
++					 offset < 0 ? BIT(7) | -offset : offset);
++}
++
++static int ak8973_set_gain(struct ak8973 *ak, int axis, u8 gain)
++{
++	ak->gain[axis] = gain;
++	return i2c_smbus_write_byte_data(ak->client, AK8973_HXGA + axis, gain);
++}
++
++/* Bring the axis to the middle of the window; returns the new reading. */
++static int ak8973_center(struct ak8973 *ak, int axis)
++{
++	int low, high, mid, ret;
++
++	for (;;) {
++		low = -AK8973_DAC_MAX;
++		high = AK8973_DAC_MAX;
++		while (low < high) {
++			mid = low + (high - low) / 2;
++			ret = ak8973_set_offset(ak, axis, mid);
++			if (!ret)
++				ret = ak8973_sample(ak, axis);
++			if (ret < 0)
++				return ret;
++			if (ret > 128)
++				low = mid + 1;
++			else
++				high = mid;
++		}
++		ret = ak8973_set_offset(ak, axis, low);
++		if (!ret)
++			ret = ak8973_sample(ak, axis);
++		if (ret < 0 || (ret > 0 && ret < 255))
++			return ret;
++		if (!ak->gain[axis])
++			return -ERANGE;
++		ret = ak8973_set_gain(ak, axis, ak->gain[axis] - 1);
++		if (ret)
++			return ret;
++	}
++}
++
++static int ak8973_measure(struct ak8973 *ak, int axis, int *val)
++{
++	int i, ret;
++
++	guard(mutex)(&ak->lock);
++	ret = ak8973_sample(ak, axis);
++	if (ret == 0 || ret == 255)
++		ret = ak8973_center(ak, axis);
++	if (ret < 0)
++		return ret;
++
++	ret = ret - 128 + ak->offset[axis] * AK8973_DAC_STEP / 1000;
++	for (i = ak->gain[axis]; i < ak->factory_gain[axis]; i++)
++		ret = ret * AK8973_GAIN_STEP / 1000;
++	*val = ret;
++	return 0;
++}
++
++static int ak8973_read_raw(struct iio_dev *indio, struct iio_chan_spec const *chan,
++			   int *val, int *val2, long mask)
++{
++	struct ak8973 *ak = iio_priv(indio);
++	int ret;
++
++	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		ret = ak8973_measure(ak, chan->address, val);
++		return ret ?: IIO_VAL_INT;
++	default:
++		return -EINVAL;
++	}
++}
++
++#define AK8973_AXIS(axis, n) {					\
++	.type = IIO_MAGN,					\
++	.modified = 1,						\
++	.channel2 = IIO_MOD_##axis,				\
++	.address = (n),						\
++	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),		\
++}
++
++static const struct iio_chan_spec ak8973_channels[] = {
++	AK8973_AXIS(X, 0), AK8973_AXIS(Y, 1), AK8973_AXIS(Z, 2),
++};
++
++static const struct iio_info ak8973_info = {
++	.read_raw = ak8973_read_raw,
++};
++
++static int ak8973_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct gpio_desc *reset;
++	struct iio_dev *indio;
++	struct ak8973 *ak;
++	int i, ret;
++
++	indio = devm_iio_device_alloc(dev, sizeof(*ak));
++	if (!indio)
++		return -ENOMEM;
++	ak = iio_priv(indio);
++	ak->client = client;
++	mutex_init(&ak->lock);
++
++	reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(reset))
++		return dev_err_probe(dev, PTR_ERR(reset), "reset\n");
++	usleep_range(100, 200);
++	gpiod_set_value_cansleep(reset, 0);
++	usleep_range(1000, 2000);
++
++	/* The gains: the EEPROM holds one factory value per axis. */
++	ret = i2c_smbus_write_byte_data(client, AK8973_MS1, MS1_EEPROM);
++	if (ret)
++		return dev_err_probe(dev, ret, "no answer\n");
++	usleep_range(300, 500);
++	for (i = 0; i < 3; i++) {
++		int gain = i2c_smbus_read_byte_data(client, AK8973_EHXGA + i);
++
++		if (gain < 0)
++			return gain;
++		ak->factory_gain[i] = gain & AK8973_GAIN;
++	}
++	ret = i2c_smbus_write_byte_data(client, AK8973_MS1, MS1_POWER_DOWN);
++	for (i = 0; !ret && i < 3; i++)
++		ret = ak8973_set_gain(ak, i, ak->factory_gain[i]);
++	if (ret)
++		return ret;
++
++	indio->name = "ak8973";
++	indio->info = &ak8973_info;
++	indio->modes = INDIO_DIRECT_MODE;
++	indio->channels = ak8973_channels;
++	indio->num_channels = ARRAY_SIZE(ak8973_channels);
++	return devm_iio_device_register(dev, indio);
++}
++
++static const struct of_device_id ak8973_match[] = {
++	{ .compatible = "asahi-kasei,ak8973" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ak8973_match);
++
++static struct i2c_driver ak8973_driver = {
++	.driver = {
++		.name = "ak8973",
++		.of_match_table = ak8973_match,
++	},
++	.probe = ak8973_probe,
++};
++module_i2c_driver(ak8973_driver);
++
++MODULE_DESCRIPTION("AKM AK8973 compass");
++MODULE_LICENSE("GPL");

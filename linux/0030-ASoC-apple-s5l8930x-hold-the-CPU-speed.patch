@@ -1,0 +1,158 @@
+Subject: [PATCH] ASoC: apple: hold the CPU's speed while a stream starts
+
+A change of the CPU's speed while the port and the codec start left
+recordings silent or with one channel, and playback inaudible. Once a
+stream runs, changes do no harm.
+---
+diff --git a/sound/soc/apple/s5l8930x-audio.c b/sound/soc/apple/s5l8930x-audio.c
+--- a/sound/soc/apple/s5l8930x-audio.c
++++ b/sound/soc/apple/s5l8930x-audio.c
+@@ -14,6 +14,7 @@
+  */
+ 
+ #include <linux/clk-provider.h>
++#include <linux/cpufreq.h>
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/hrtimer.h>
+@@ -23,6 +24,8 @@
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_qos.h>
++#include <linux/workqueue.h>
+ #include <sound/pcm_params.h>
+ #include <sound/soc.h>
+ 
+@@ -73,6 +76,7 @@
+ #define MAX_CMDS	64
+ 
+ #define MCLK_HZ		6000000
++#define SETTLE_MS	200
+ 
+ struct s5l_audio;
+ 
+@@ -87,7 +91,7 @@ struct s5l_dir {
+ 	unsigned int buf_bytes, period_bytes, periods, last_period;
+ 	struct hrtimer timer;
+ 	ktime_t tick;
+-	bool running;
++	bool running, started;
+ };
+ 
+ struct s5l_audio {
+@@ -100,6 +104,10 @@ struct s5l_audio {
+ 	struct mutex port_lock;		/* for the two below and the port's clocks */
+ 	unsigned int users;
+ 	bool mclk_on;
++	struct mutex speed_lock;	/* for the two below */
++	struct freq_qos_request speed;
++	bool held;
++	struct delayed_work settled;
+ 	spinlock_t lock;
+ 	struct platform_device *card_pdev;
+ 	struct snd_soc_card card;
+@@ -137,6 +145,57 @@ static int s5l_nco_set(struct s5l_audio *a, u32 hz)
+ 	return ret ?: readl_poll_timeout_atomic(r, v, !(v & BIT(9)), 1, 1000);
+ }
+ 
++/* --- the CPU's speed ---------------------------------------------------------- */
++
++/*
++ * A change of the CPU's speed while the port and the codec start leaves the
++ * stream silent or with one channel; later ones do no harm.  So the speed is
++ * held from a stream's opening until it has run for a while.
++ */
++static void s5l_speed_hold(struct s5l_dir *d)
++{
++	struct s5l_audio *a = d->a;
++	struct cpufreq_policy *policy;
++
++	mutex_lock(&a->speed_lock);
++	d->started = false;
++	policy = a->held ? NULL : cpufreq_cpu_get(0);
++	if (policy) {
++		if (freq_qos_add_request(&policy->constraints, &a->speed, FREQ_QOS_MIN,
++					 policy->cpuinfo.max_freq) >= 0)
++			a->held = true;
++		cpufreq_cpu_put(policy);
++		/* The request alone is acted upon later. */
++		cpufreq_update_policy(0);
++	}
++	mutex_unlock(&a->speed_lock);
++}
++
++static void s5l_speed_release(struct work_struct *work)
++{
++	struct s5l_audio *a = container_of(work, struct s5l_audio, settled.work);
++	bool starting = false;
++	int i;
++
++	mutex_lock(&a->speed_lock);
++	for (i = 0; i < 2; i++)
++		starting |= a->dir[i].substream && !a->dir[i].started;
++	if (a->held && !starting) {
++		freq_qos_remove_request(&a->speed);
++		a->held = false;
++	}
++	mutex_unlock(&a->speed_lock);
++}
++
++static void s5l_speed_stop(void *data)
++{
++	struct s5l_audio *a = data;
++
++	cancel_delayed_work_sync(&a->settled);
++	if (a->held)
++		freq_qos_remove_request(&a->speed);
++}
++
+ /* --- the port --------------------------------------------------------------- */
+ 
+ /*
+@@ -329,6 +388,7 @@ static int s5l_pcm_open(struct snd_soc_component *component, struct snd_pcm_subs
+ 	if (ret)
+ 		return ret;
+ 	d->substream = ss;
++	s5l_speed_hold(d);
+ 	writel(BIT(d->ch % 32), a->cdma + CDMA_CLK_ON(d->ch));
+ 	return 0;
+ }
+@@ -346,6 +406,7 @@ static int s5l_pcm_close(struct snd_soc_component *component, struct snd_pcm_sub
+ 		s5l_port_off(a);
+ 	mutex_unlock(&a->port_lock);
+ 	d->substream = NULL;
++	mod_delayed_work(system_wq, &a->settled, 0);
+ 	return 0;
+ }
+ 
+@@ -375,6 +436,7 @@ static int s5l_pcm_prepare(struct snd_soc_component *component, struct snd_pcm_s
+ 
+ 	hrtimer_cancel(&d->timer);
+ 	s5l_dma_stop(d);
++	s5l_speed_hold(d);
+ 	d->buf_dma = ss->runtime->dma_addr;
+ 	d->buf_bytes = snd_pcm_lib_buffer_bytes(ss);
+ 	d->last_period = 0;
+@@ -412,7 +474,9 @@ static int s5l_pcm_trigger(struct snd_soc_component *component, struct snd_pcm_s
+ 		s5l_dma_start(d, d->last_period);
+ 		writel(COM_START, a->i2s + com);
+ 		d->running = true;
++		d->started = true;
+ 		spin_unlock_irqrestore(&a->lock, flags);
++		mod_delayed_work(system_wq, &a->settled, msecs_to_jiffies(SETTLE_MS));
+ 		hrtimer_start(&d->timer, d->tick, HRTIMER_MODE_REL);
+ 		return 0;
+ 	case SNDRV_PCM_TRIGGER_STOP:
+@@ -535,6 +599,11 @@ static int s5l_audio_probe(struct platform_device *pdev)
+ 	a->dev = dev;
+ 	spin_lock_init(&a->lock);
+ 	mutex_init(&a->port_lock);
++	mutex_init(&a->speed_lock);
++	INIT_DELAYED_WORK(&a->settled, s5l_speed_release);
++	ret = devm_add_action_or_reset(dev, s5l_speed_stop, a);
++	if (ret)
++		return ret;
+ 	platform_set_drvdata(pdev, a);
+ 
+ 	/* not claimed: the clock registers sit inside the system timer's block */
