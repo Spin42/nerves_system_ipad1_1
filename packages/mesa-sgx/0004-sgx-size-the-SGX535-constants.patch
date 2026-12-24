@@ -1,0 +1,27 @@
+Subject: [PATCH] sgx: declare the SGX535 fragment constants in units of 32
+
+In units of 4 a program with 29 constants or more locked the GPU up.
+---
+--- a/src/gallium/winsys/sgx/drm/sgx_frame.c	2026-12-24 20:35:17.074340364 +0100
++++ b/src/gallium/winsys/sgx/drm/sgx_frame.c	2026-12-24 20:46:23.944517165 +0100
+@@ -3089,15 +3089,16 @@
+       blk[n++] = st->stencil ? st->ispc[0] : 0x0e000000;
+       blk[n++] = pds_word(c, sec, rows);
+       /* PDS size word (535, REG-AUDIT 9): PIXELSIZE b0-6 in dwords,
+-       * USE_SEC_EXEC b15, USETASKSIZE b16-17 = 3, SECATTRSIZE b18-24
+-       * (Apple's uniform: 1 with sa5 read; taken as units of 4 like the 545's,
+-       * which never declares too few), PDSTASKSIZE b25-29 (Apple's textured
++       * USE_SEC_EXEC b15, USETASKSIZE b16-17 = 3, SECATTRSIZE b18-24 in
++       * units of 32 (30 dwords fit in 1 and 34 don't, 58 in 2, 90 in 3; too
++       * few and draws overwrite each other's constants, 8 or more locks the
++       * GPU up) [HW], PDSTASKSIZE b25-29 (Apple's textured
+        * program: 0xf). Apple's uniform word 0x00078000 declared too few
+        * secondaries for a compiled program (sa9) and no pixel input for an
+        * iterated one (that locked the 3D up). */
+       blk[n++] = ((fs->pa_dwords + (uint32_t)SGX_OPT_NUM("SGX535_PA_EXTRA", 0)) & 0x7f) |
+                  0x8000 | 3u << 16 |
+-                 MIN2((fs->sec_dwords + 3) >> 2, 0x7fu) << 18 |
++                 ((fs->sec_dwords + 31) >> 5) << 18 |
+                  (fs->n_douti ? (uint32_t)SGX_OPT_NUM("SGX535_PSIZE", 0xf) << 25 : 0);
+       c->pix535_code_va = fs->code;
+       prim = pds_pixel(c, doutu_w0(c, fs->code, false, fs->temps), 0,

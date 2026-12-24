@@ -3,4 +3,6 @@ menu "iPad 1 packages"
 
 source "$NERVES_DEFCONFIG_DIR/packages/k48-nand/Config.in"
 
+source "$NERVES_DEFCONFIG_DIR/packages/mesa-sgx/Config.in"
+
 endmenu

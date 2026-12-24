@@ -1,0 +1,220 @@
+Subject: [PATCH] sgx: add native fences
+
+EGL_ANDROID_native_fence_sync: a render as a sync file, from its point on the
+timeline, and waits on sync files from elsewhere.
+---
+--- a/src/gallium/drivers/sgx/sgx_context.c	2026-12-24 20:34:53.916847119 +0100
++++ b/src/gallium/drivers/sgx/sgx_context.c	2026-12-24 20:35:17.074901086 +0100
+@@ -7,7 +7,10 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <time.h>
++#include <unistd.h>
+ 
++#include "util/libsync.h"
++#include "util/os_file.h"
+ #include "util/os_misc.h"
+ #include "util/os_time.h"
+ #include "util/u_debug.h"
+@@ -30,6 +33,7 @@
+ struct sgx_fence {
+    struct pipe_reference reference;
+    uint32_t seq;
++   int fd; /* an imported sync file instead of seq, or -1 */
+ };
+ 
+ static void
+@@ -37,8 +41,13 @@
+                     struct pipe_fence_handle *fence)
+ {
+    if (pipe_reference((struct pipe_reference *)*ptr,
+-                      (struct pipe_reference *)fence))
+-      FREE(*ptr);
++                      (struct pipe_reference *)fence)) {
++      struct sgx_fence *old = (struct sgx_fence *)*ptr;
++
++      if (old->fd >= 0)
++         close(old->fd);
++      FREE(old);
++   }
+    *ptr = fence;
+ }
+ 
+@@ -47,8 +56,11 @@
+                  struct pipe_fence_handle *fence, uint64_t timeout)
+ {
+    struct sgx_screen *screen = sgx_screen(pscreen);
++   int fd = ((struct sgx_fence *)fence)->fd;
+    bool done;
+ 
++   if (fd >= 0)
++      return !sync_wait(fd, timeout ? 2000 : 0);
+    simple_mtx_lock(&screen->lock);
+    done = !screen->hw ||
+           !sgxws_wait_seq(screen->hw, ((struct sgx_fence *)fence)->seq,
+@@ -57,6 +69,53 @@
+    return done;
+ }
+ 
++static int
++sgx_fence_get_fd(struct pipe_screen *pscreen, struct pipe_fence_handle *fence)
++{
++   struct sgx_screen *screen = sgx_screen(pscreen);
++   struct sgx_fence *f = (struct sgx_fence *)fence;
++   int fd;
++
++   if (f->fd >= 0)
++      return os_dupfd_cloexec(f->fd);
++   simple_mtx_lock(&screen->lock);
++   fd = screen->hw ? sgxws_seq_sync_file(screen->hw, f->seq) : -1;
++   simple_mtx_unlock(&screen->lock);
++   return fd < 0 ? -1 : fd;
++}
++
++static void
++sgx_create_fence_fd(struct pipe_context *pctx, struct pipe_fence_handle **fence,
++                    int fd, enum pipe_fd_type type)
++{
++   struct sgx_fence *f;
++
++   *fence = NULL;
++   fd = type == PIPE_FD_TYPE_NATIVE_SYNC ? os_dupfd_cloexec(fd) : -1;
++   if (fd < 0)
++      return;
++   f = CALLOC_STRUCT(sgx_fence);
++   if (!f) {
++      close(fd);
++      return;
++   }
++   pipe_reference_init(&f->reference, 1);
++   f->fd = fd;
++   *fence = (struct pipe_fence_handle *)f;
++}
++
++/* Renders run in order, so only an imported fence takes a wait: here, on the
++ * CPU, before what comes after it is recorded. */
++static void
++sgx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *fence,
++                      uint64_t value)
++{
++   struct sgx_fence *f = (struct sgx_fence *)fence;
++
++   if (f->fd >= 0 && sync_wait(f->fd, 2000))
++      mesa_logw("sgx: an imported fence did not signal");
++}
++
+ struct sgx_resource *
+ sgx_recording(struct sgx_context *ctx)
+ {
+@@ -257,6 +316,7 @@
+       struct sgx_fence *f = CALLOC_STRUCT(sgx_fence);
+ 
+       pipe_reference_init(&f->reference, 1);
++      f->fd = -1;
+       f->seq = ctx->hw ? sgxws_next_seq(ctx->hw) - 1 : 0;
+       *fence = NULL;
+       sgx_fence_reference(pctx->screen, fence, (struct pipe_fence_handle *)f);
+@@ -415,6 +475,8 @@
+    ctx->base.destroy = sgx_context_destroy;
+    ctx->base.flush = sgx_flush;
+    ctx->base.flush_resource = sgx_flush_resource;
++   ctx->base.create_fence_fd = sgx_create_fence_fd;
++   ctx->base.fence_server_sync = sgx_fence_server_sync;
+    ctx->base.get_device_reset_status = sgx_get_device_reset_status;
+    ctx->base.set_device_reset_callback = sgx_set_device_reset_callback;
+    ctx->base.set_debug_callback = u_default_set_debug_callback;
+@@ -443,4 +505,5 @@
+ {
+    screen->base.fence_reference = sgx_fence_reference;
+    screen->base.fence_finish = sgx_fence_finish;
++   screen->base.fence_get_fd = sgx_fence_get_fd;
+ }
+--- a/src/gallium/drivers/sgx/sgx_screen.c	2026-12-24 20:34:53.921629025 +0100
++++ b/src/gallium/drivers/sgx/sgx_screen.c	2026-12-24 20:35:17.074786371 +0100
+@@ -366,8 +366,10 @@
+     * GL_RENDERBUFFER_SAMPLES (docs/GL3.md) */
+    caps->mixed_framebuffer_sizes = true;
+    /* linear render targets, over powervr_sgx */
+-   if (sgxws_dev_has_dmabuf(sgx_screen(pscreen)->dev))
++   if (sgxws_dev_has_dmabuf(sgx_screen(pscreen)->dev)) {
+       caps->dmabuf = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT;
++      caps->native_fence_fd = true;
++   }
+ }
+ 
+ static bool
+--- a/src/gallium/winsys/sgx/drm/sgx_frame.c	2026-12-24 20:34:53.931437526 +0100
++++ b/src/gallium/winsys/sgx/drm/sgx_frame.c	2026-12-24 20:35:17.074340364 +0100
+@@ -3475,6 +3475,13 @@
+ }
+ 
+ int
++sgxws_seq_sync_file(struct sgxws_ctx *c, uint32_t seq)
++{
++   return c->dev->kif->seq_sync_file ? c->dev->kif->seq_sync_file(c, seq)
++                                     : -ENOSYS;
++}
++
++int
+ sgxws_wait_idle(struct sgxws_ctx *c, unsigned timeout_ms)
+ {
+    return sgxws_wait_seq_(c, c->kicks, timeout_ms);
+--- a/src/gallium/winsys/sgx/drm/sgx_frame.h	2026-12-24 20:34:53.941231990 +0100
++++ b/src/gallium/winsys/sgx/drm/sgx_frame.h	2026-12-24 20:35:17.074099825 +0100
+@@ -341,6 +341,8 @@
+    unsigned ring_kicks;
+    /* 0 once kick seq is done; timeout 0 polls */
+    int (*wait_seq)(struct sgxws_ctx *c, uint32_t seq, unsigned timeout_ms);
++   /* a sync file that signals once kick seq is done, or -errno */
++   int (*seq_sync_file)(struct sgxws_ctx *c, uint32_t seq);
+    /* the frame line SGX_DEBUG=frame prints, the backend's part */
+    void (*frame_info)(struct sgxws_ctx *c, char *buf, unsigned size);
+ };
+--- a/src/gallium/winsys/sgx/drm/sgx_powervr_sgx.c	2026-12-24 20:34:53.926525626 +0100
++++ b/src/gallium/winsys/sgx/drm/sgx_powervr_sgx.c	2026-12-24 20:35:17.074721850 +0100
+@@ -1235,6 +1235,26 @@
+    return timeline_wait(ddev(c->dev), k->point[seq % c->slots], timeout_ms);
+ }
+ 
++/* The slot of an older kick holds a later point: the file signals late, never
++ * early.  Without a kick it is signalled from the start. */
++static int
++psgx_seq_sync_file(struct sgxws_ctx *c, uint32_t seq)
++{
++   struct psgx_ctx *k = c->k;
++   struct psgx_dev *dd = ddev(c->dev);
++   uint64_t point = seq ? k->point[seq % c->slots] : 0;
++   uint32_t tmp;
++   int fd = -1, e = 0;
++
++   if (drmSyncobjCreate(dd->fd, DRM_SYNCOBJ_CREATE_SIGNALED, &tmp))
++      return -errno;
++   if ((point && drmSyncobjTransfer(dd->fd, tmp, 0, dd->timeline, point, 0)) ||
++       drmSyncobjExportSyncFile(dd->fd, tmp, &fd))
++      e = -errno;
++   drmSyncobjDestroy(dd->fd, tmp);
++   return e ? e : fd;
++}
++
+ /* ------------------------------------------------------------------ device */
+ 
+ static void
+@@ -1278,6 +1298,7 @@
+    .rt_fini = psgx_rt_fini,
+    .kick = psgx_kick,
+    .wait_seq = psgx_wait_seq,
++   .seq_sync_file = psgx_seq_sync_file,
+ };
+ 
+ static int
+--- a/src/gallium/winsys/sgx/drm/sgxws.h	2026-12-24 20:34:53.936418455 +0100
++++ b/src/gallium/winsys/sgx/drm/sgxws.h	2026-12-24 20:35:17.074181828 +0100
+@@ -546,6 +546,8 @@
+ int sgxws_wait_idle(struct sgxws_ctx *c, unsigned timeout_ms);
+ /* wait for the renders up to kick number seq (0 when done; timeout 0 polls) */
+ int sgxws_wait_seq(struct sgxws_ctx *c, uint32_t seq, unsigned timeout_ms);
++/* a sync file that signals once those renders are done, or -errno */
++int sgxws_seq_sync_file(struct sgxws_ctx *c, uint32_t seq);
+ /* the last kick known done, looking without waiting; the kick number the
+  * frame being recorded will get (renders finish in kick order) */
+ uint32_t sgxws_done_seq(struct sgxws_ctx *c);

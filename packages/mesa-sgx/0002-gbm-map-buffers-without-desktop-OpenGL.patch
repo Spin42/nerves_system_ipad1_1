@@ -1,0 +1,22 @@
+Subject: [PATCH] gbm: map buffers without desktop OpenGL
+
+The context that gbm_bo_map() copies with is an OpenGL one, which a build
+with -Dopengl=false cannot create.
+---
+--- a/src/gbm/backends/dri/gbm_dri.c	2026-12-24 20:19:00.356116342 +0100
++++ b/src/gbm/backends/dri/gbm_dri.c	2026-12-24 20:23:40.042407606 +0100
+@@ -1061,6 +1061,14 @@
+                                              __DRI_API_OPENGL,
+                                              NULL, NULL, 0, NULL,
+                                              &error, NULL, true);
++      if (!dri->context) {
++         const uint32_t es2[] = { __DRI_CTX_ATTRIB_MAJOR_VERSION, 2 };
++
++         dri->context = driCreateContextAttribs(dri->screen,
++                                                __DRI_API_GLES2,
++                                                NULL, NULL, 1, es2,
++                                                &error, NULL, true);
++      }
+    }
+    assert(dri->context);
+    mtx_unlock(&dri->mutex);

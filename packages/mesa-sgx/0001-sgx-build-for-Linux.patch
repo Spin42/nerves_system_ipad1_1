@@ -1,0 +1,27 @@
+Subject: [PATCH] sgx: build for Linux
+
+The port builds for Android: Linux also needs util/log.h for mesa_logw, and
+the dispatch pointer exported as a native TLS symbol.
+---
+diff --git a/src/gallium/drivers/sgx/sgx_resource.c b/src/gallium/drivers/sgx/sgx_resource.c
+--- a/src/gallium/drivers/sgx/sgx_resource.c
++++ b/src/gallium/drivers/sgx/sgx_resource.c
+@@ -10,6 +10,7 @@
+ #include "drm-uapi/drm_fourcc.h"
+ #include "frontend/winsys_handle.h"
+ #include "renderonly/renderonly.h"
++#include "util/log.h"
+ #include "util/format/u_format.h"
+ #include "util/os_time.h"
+ #include "util/u_atomic.h"
+diff --git a/src/gallium/targets/dri/dri.sym.in b/src/gallium/targets/dri/dri.sym.in
+--- a/src/gallium/targets/dri/dri.sym.in
++++ b/src/gallium/targets/dri/dri.sym.in
+@@ -7,6 +7,7 @@
+                 _mesa_glapi_set_context;
+                 _mesa_glapi_set_dispatch;
+                 __emutls_v._mesa_glapi_tls_Context; # t4: API 22 = emulated TLS (was _mesa_glapi_tls_Context)
++                _mesa_glapi_tls_Dispatch;
+                 __emutls_v._mesa_glapi_tls_Dispatch;
+ 
+ 		ddebug_screen_create;

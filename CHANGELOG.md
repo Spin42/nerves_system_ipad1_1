@@ -6,6 +6,7 @@
   sensor, clock, buttons, headphone jack, CPU speed by load and USB host.
   The touchscreen and Bluetooth need the new launcher package: run
   `mix ipad1.prepare` and `mix ipad1.install` again
+* OpenGL ES 2 on the GPU, through the `powervr_sgx` kernel driver and Mesa
 * `ipad1-sleep [SECONDS]` puts the iPad to sleep
 * A driver for video on the dock connector, not yet tried with an adapter:
   `modprobe s5l8930x-dp`

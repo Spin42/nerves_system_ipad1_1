@@ -175,18 +175,27 @@ does not wake is restarted by its watchdog within three minutes.
 ### Emerge UI
 
 [Emerge](https://hex.pm/packages/emerge) 0.5.1 runs from its precompiled
-library, drawn by the CPU. This system does not export `TARGET_ABI`, so set it
-for the build:
+library, drawn by the GPU or the CPU. This system does not export `TARGET_ABI`,
+so set it for the build:
 
 ```bash
 TARGET_ABI=gnueabihf MIX_TARGET=ipad1_1 mix firmware
 ```
 
-with `config :emerge, compiled_backends: [drm: [:raster]]` in
+with `config :emerge, compiled_backends: [drm: [:raster, :opengl]]` in
 `config/config.exs`, and `%Emerge.Config.DRM{card: "/dev/dri/card0"}` with
-`%Emerge.Config.Renderer{api: :raster}` in the viewport. One moving card runs
-at 60 frames a second, four with blurred shadows at 42, and a full-screen
-animated gradient at 21.
+`%Emerge.Config.Renderer{api: :opengl}` in the viewport (`:raster` for the CPU).
+Frames a second, full screen:
+
+| Scene | GPU | CPU |
+|---|---|---|
+| One moving card | 60 | 60 |
+| Four moving cards with blurred shadows | 50 | 42 |
+| The whole background an animated gradient | 16 | 21 |
+
+The GPU is slow at computing every pixel of the screen, so keep animated
+gradients small. The first frame takes about two seconds, while the shaders
+are compiled.
 
 ## When something goes wrong
 
@@ -219,7 +228,8 @@ Checked on two iPad1,1 (16 GB, iOS 5.1.1):
 | Firmware upload (`mix upload`) into the other slot, its trial start and validation | yes |
 | Revert of an upgrade that does not validate | not yet checked on a device |
 | Shrinking Data and adding "Nerves" from iOS | yes, on an iPad with its original partitions |
-| Screen through DRM (`/dev/dri/card0`): page flips at 60 Hz, no acceleration | yes |
+| Screen through DRM (`/dev/dri/card0`): page flips at 60 Hz | yes |
+| GPU (PowerVR SGX535): OpenGL ES 2 through EGL and GBM, `/dev/dri/renderD128` | yes |
 | Touchscreen, with Apple's firmware and the iPad's calibration copied from iOS | starts and restarts by itself; not yet checked with fingers |
 | Speakers and microphone (ALSA) | yes |
 | Headphone jack, headset microphone and button | simulated only |
@@ -228,8 +238,8 @@ Checked on two iPad1,1 (16 GB, iOS 5.1.1):
 | CPU at 500 MHz or 1 GHz by load | yes |
 | USB host, through `/sys/class/usb_role` | the controllers start; no device tried |
 | Sleep, with `ipad1-sleep [SECONDS]` | yes, woken by its alarm; Home, Sleep and touch not tried in Nerves. One sleep in testing did not come back and the watchdog restarted the iPad; the cause is not known |
-| Dock video output, with `modprobe s5l8930x-dp` (`/dev/dri/card1`) | the driver loads and its display pipe runs at 60 Hz; no adapter or picture tried |
-| GPU, video decoder, 3G and GPS | no |
+| Dock video output, with `modprobe s5l8930x-dp` (`/dev/dri/card2`) | the driver loads and its display pipe runs at 60 Hz; no adapter or picture tried |
+| Video decoder, 3G and GPS | no |
 | Starting without iOS | no |
 
 ## Development
