@@ -20,8 +20,8 @@
  * and, per slot, a boot image (docs/DESIGN.md). This program applies the
  * trial-and-revert rule (ios/lib/slot.h), checks the active slot's boot
  * image and writes its payload to PAYLOAD for k48ap-hold. It also gives the
- * firmware the iPad's serial number and Apple's Wi-Fi firmware, which
- * Linux cannot read here.
+ * firmware the iPad's serial number and Apple's Wi-Fi, Bluetooth and
+ * touchscreen firmware, which Linux cannot read here.
  *
  * Raw device I/O is in whole 4096-byte blocks at 4096-byte offsets. Lines go
  * out with write(): a stdio buffer would be lost at the exec. Nothing here
@@ -30,6 +30,7 @@
  * Exit status of check: 0 ready, 75 no Nerves partition, 77 unsupported
  * flash, 80 no firmware installed, anything else an error. Installed setuid root; accepts
  * nothing else. */
+#include "bluetool.h"
 #include "bootimage.h"
 #include "flash_check.h"
 #include "flash_profile.h"
@@ -64,6 +65,12 @@ extern void *CFStringCreateWithCString(void *, const char *, unsigned);
 extern unsigned long CFGetTypeID(void *), CFStringGetTypeID(void);
 extern unsigned char CFStringGetCString(void *, char *, long, unsigned);
 extern void CFRelease(void *);
+extern unsigned long CFDataGetTypeID(void), CFDictionaryGetTypeID(void);
+extern long CFDataGetLength(void *);
+extern const unsigned char *CFDataGetBytePtr(void *);
+extern void *CFDataCreate(void *, const unsigned char *, long);
+extern void *CFPropertyListCreateWithData(void *, void *, unsigned long, long *, void **);
+extern void *CFDictionaryGetValue(void *, void *);
 extern void *IOServiceMatching(const char *);
 extern unsigned IOServiceGetMatchingService(unsigned, void *);
 extern void *IORegistryEntryCreateCFProperty(unsigned, void *, void *, unsigned);
@@ -74,6 +81,9 @@ extern int IOObjectRelease(unsigned);
 #define PAYLOAD "/var/run/nerves-ipad1-payload.bin"
 #define LOG "/var/log/nerves-ipad1.log"
 #define WIFI "/usr/share/firmware/wifi/4329b1/"
+#define BLUETOOL "/usr/sbin/BlueTool"
+#define TOUCH "/usr/share/firmware/multitouch/iPad.mtprops"
+#define TOUCH_CALIBRATION 1024
 #define BLOCK 4096UL
 #define UTF8 0x08000100U
 #define O_RDWR 2
@@ -231,16 +241,68 @@ static int wifi_address(unsigned char mac[6])
     return found;
 }
 
-/* Builds the Wi-Fi firmware region from iOS's files into wifi_next; wifi_now
+/* The value of a dictionary, checked to be of a type; not retained */
+static void *value_of(void *dictionary, const char *name, unsigned long type)
+{
+    void *key = CFStringCreateWithCString(0, name, UTF8), *value = 0;
+    if (key && dictionary)
+        value = CFDictionaryGetValue(dictionary, key);
+    if (key)
+        CFRelease(key);
+    return value && CFGetTypeID(value) == type ? value : 0;
+}
+
+/* The touch controller's firmware as CFData, or 0 */
+static void *touch_firmware(void)
+{
+    size_t size = 0;
+    unsigned char *file = read_file(TOUCH, &size);
+    void *raw = file ? CFDataCreate(0, file, (long)size) : 0;
+    void *properties = raw ? CFPropertyListCreateWithData(0, raw, 0, 0, 0) : 0, *found = 0;
+    if (properties && CFGetTypeID(properties) == CFDictionaryGetTypeID())
+        found = value_of(value_of(properties, "Z2F13,1", CFDictionaryGetTypeID()), "Constructed Firmware",
+                         CFDataGetTypeID());
+    if (found && CFDataGetLength(found) > 2 && CFDataGetBytePtr(found)[0] == 0x18 && CFDataGetBytePtr(found)[1] == 0xe1)
+        found = CFDataCreate(0, CFDataGetBytePtr(found), CFDataGetLength(found));
+    else
+        found = 0;
+    if (properties)
+        CFRelease(properties);
+    if (raw)
+        CFRelease(raw);
+    free(file);
+    return found;
+}
+
+/* This iPad's touch calibration, which iOS's driver publishes, as CFData, or 0 */
+static void *touch_calibration(void)
+{
+    unsigned service = IOServiceGetMatchingService(0, IOServiceMatching("AppleMultitouchZ2SPI"));
+    void *key = CFStringCreateWithCString(0, "Calibration Data", UTF8);
+    void *value = service && key ? IORegistryEntryCreateCFProperty(service, key, 0, 0) : 0;
+    if (value && (CFGetTypeID(value) != CFDataGetTypeID() || CFDataGetLength(value) != TOUCH_CALIBRATION)) {
+        CFRelease(value);
+        value = 0;
+    }
+    if (key)
+        CFRelease(key);
+    if (service)
+        IOObjectRelease(service);
+    return value;
+}
+
+/* Builds the firmware region from iOS's files into wifi_next; wifi_now
  * holds the region as it is on the disk. Returns the number of bytes to
  * write (whole blocks), 0 when the disk already holds the same, or -1 when
  * iOS's files are missing. */
 static long wifi_region(void)
 {
-    unsigned char *firmware, *text, mac[6], digest[32];
-    size_t firmware_size = 0, text_size = 0;
+    unsigned char *firmware, *text, *tool, mac[6], digest[32];
+    size_t firmware_size = 0, text_size = 0, tool_size = 0;
     unsigned long nvram_size, used;
-    struct wifi_file files[2];
+    struct wifi_file files[5];
+    unsigned count = 2;
+    void *touch, *calibration;
     firmware = read_file(WIFI "duo.bin", &firmware_size);
     text = read_file(WIFI "duo.txt", &text_size);
     if (!firmware || !text) {
@@ -256,7 +318,26 @@ static long wifi_region(void)
     files[0] = (struct wifi_file){"brcmfmac4329-sdio.bin", firmware, firmware_size};
     files[1] = (struct wifi_file){"brcmfmac4329-sdio.txt", nvram, nvram_size};
     memcpy(wifi_next, wifi_now, sizeof(wifi_next));
-    used = nvram_size ? wifi_region_build(wifi_next, sizeof(wifi_next), files, 2) : 0;
+    tool = read_file(BLUETOOL, &tool_size);
+    files[count].name = "BCM4329B1.hcd";
+    if (tool && (files[count].data = bluetool_patchram(tool, tool_size, &files[count].length)))
+        ++count;
+    else
+        say("Bluetooth: iOS's firmware is missing.");
+    touch = touch_firmware();
+    calibration = touch_calibration();
+    if (touch && calibration) {
+        files[count++] = (struct wifi_file){"z2f13.bin", CFDataGetBytePtr(touch), (unsigned long)CFDataGetLength(touch)};
+        files[count++] = (struct wifi_file){"z2f13-calibration.bin", CFDataGetBytePtr(calibration), TOUCH_CALIBRATION};
+    } else {
+        say("Touchscreen: iOS's firmware or calibration is missing.");
+    }
+    used = nvram_size ? wifi_region_build(wifi_next, sizeof(wifi_next), files, count) : 0;
+    if (touch)
+        CFRelease(touch);
+    if (calibration)
+        CFRelease(calibration);
+    free(tool);
     free(firmware);
     free(text);
     if (!used)

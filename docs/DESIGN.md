@@ -16,7 +16,7 @@ is started from a running, jailbroken iOS 5.1.1 (9B206):
    it reads the firmware environment on the Nerves disk, decides which slot
    to start, reads that slot's boot image from the disk and checks its
    SHA-256, and writes its payload to `/var/run/nerves-ipad1-payload.bin`.
-   It also keeps the Wi-Fi firmware region and the serial number on the disk
+   It also keeps the firmware region and the serial number on the disk
    up to date (below). It then runs `k48ap-hold`.
 3. **k48ap-hold** (`ios/hold`) loads the payload, Apple's iBSS and iBEC
    (from the 5.1.1 IPSW, patched) and a small stub into memory, schedules
@@ -50,7 +50,7 @@ blocks, as in `fwup_include/fwup-common.conf`:
 |---|---|---|
 | 0 | 1 block | MBR, never rewritten after installation |
 | 1 MiB | 128 KiB | firmware environment, in U-Boot's format |
-| 1 MiB + 128 KiB | 768 KiB | Wi-Fi firmware region (written by the helper) |
+| 1 MiB + 128 KiB | 768 KiB | firmware region (written by the helper) |
 | 2 MiB | up to 32 MiB | boot image of slot A (no filesystem) |
 | 34 MiB | up to 32 MiB | boot image of slot B |
 | 66 MiB | 192 MiB | partition 1: root filesystem A (squashfs) |
@@ -88,11 +88,10 @@ The variables, as on the iPad 2 except for the board prefix:
 
 The trial and revert rule is the iPad 2's (`ios/lib/slot.c`).
 
-### The Wi-Fi firmware region
+### The firmware region
 
-Apple's BCM4329 firmware and NVRAM may not be shipped. The helper copies
-them from iOS (`/usr/share/firmware/wifi/4329b1/`) into the region at
-1 MiB + 128 KiB, when the region does not already hold the same files:
+Apple's firmware for the Wi-Fi, Bluetooth and touch chips may not be shipped.
+The helper copies it from iOS into the region at 1 MiB + 128 KiB, when the region does not already hold the same files:
 
     offset 0   "NWF1"
            4   u32 LE: number of files (at most 8)
@@ -101,12 +100,22 @@ them from iOS (`/usr/share/firmware/wifi/4329b1/`) into the region at
           16   per file: 32-byte NUL-padded name, u32 LE length, data,
                padding to 4 bytes
 
-with the names Linux expects: `brcmfmac4329-sdio.bin` and
-`brcmfmac4329-sdio.txt`. The NVRAM gets a `macaddr=` line when it has none
+with the names Linux expects:
+
+| File | From iOS |
+|---|---|
+| `brcmfmac4329-sdio.bin`, `brcmfmac4329-sdio.txt` | `/usr/share/firmware/wifi/4329b1/` |
+| `BCM4329B1.hcd` | the iPad 1's patchram inside `/usr/sbin/BlueTool` (`ios/lib/bluetool.c`) |
+| `z2f13.bin` | `/usr/share/firmware/multitouch/iPad.mtprops` |
+| `z2f13-calibration.bin` | this iPad's own, from the I/O Registry (`AppleMultitouchZ2SPI`) |
+
+Without the last three, Nerves starts without Bluetooth's patch or without
+the touchscreen. The NVRAM gets a `macaddr=` line when it has none
 (the iPad's own Wi-Fi address, from iOS). The initramfs reads the region
 from `/dev/nbd0`, checks it, and puts the files in a tmpfs that it mounts
-over the new root's `/lib/firmware/brcm` before switch_root. brcmfmac is a
-module, loaded once Nerves runs.
+over the new root's `/lib/firmware/brcm` before switch_root;
+`/lib/firmware/apple`, where the touchscreen's driver looks, is a link to it.
+The drivers that need these files are modules, loaded once Nerves runs.
 
 ## The flash: k48yaftl over NBD
 
@@ -234,8 +243,8 @@ tasks, adapted to the iPad 1.
 Written for this system or for the iPad 1 port: the other kernel patches
 (timer, watchdog and restart, I2C, backlight, brcmfmac's association
 request, the device tree), the trampoline, k48ap-hold, the initramfs and
-the Wi-Fi firmware region.
+the firmware region.
 
 No file in this repository contains Apple's code or firmware. The prepare
 step derives Apple's loaders on the user's computer, and the launcher copies
-the Wi-Fi firmware from the iPad's own iOS.
+the chips' firmware from the iPad's own iOS.

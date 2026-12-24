@@ -73,7 +73,10 @@ identity=$("${ssh[@]}" 'sysctl -n hw.machine kern.osversion' | tr '\n' ' ')
     { echo "the iPad needs OpenSSL and dpkg (from Cydia)" >&2; exit 1; }
 
 version=$(dpkg-deb -f "$deb" Version)
-if [ "$("${ssh[@]}" "dpkg-query -W -f='\${Version}' local.nerves.ipad1 2>/dev/null || true")" = "$version" ]; then
+# The helper is compared as well: it changes between releases too.
+wanted=$(dpkg-deb --fsys-tarfile "$deb" | tar -xO ".$helper" | sha256sum | cut -d' ' -f1)
+if [ "$("${ssh[@]}" "dpkg-query -W -f='\${Version}' local.nerves.ipad1 2>/dev/null || true" < /dev/null)" = "$version" ] &&
+    "${ssh[@]}" "openssl dgst -sha256 $helper | grep -q $wanted" < /dev/null; then
     echo "==> Launcher package $version is already installed"
 else
     echo "==> Installing the launcher package $version"

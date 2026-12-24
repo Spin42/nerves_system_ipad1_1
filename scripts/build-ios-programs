@@ -67,7 +67,7 @@ stub CoreFoundation /System/Library/Frameworks/CoreFoundation.framework/CoreFoun
     _CFNumberCreate _CFDateCreate _CFAbsoluteTimeGetCurrent _CFStringCreateWithCString _CFGetTypeID _CFStringGetTypeID \
     _CFStringGetCString _CFRelease _CFDictionaryGetCount _CFDictionaryGetKeysAndValues _CFArrayGetCount \
     _CFArrayGetValueAtIndex _CFNumberGetTypeID _CFBooleanGetTypeID _CFDataGetTypeID _CFArrayGetTypeID \
-    _CFDictionaryGetTypeID _CFNumberGetValue _CFBooleanGetValue _CFDataGetLength _CFDataGetBytePtr
+    _CFDictionaryGetTypeID _CFDataCreate _CFPropertyListCreateWithData _CFDictionaryGetValue _CFNumberGetValue _CFBooleanGetValue _CFDataGetLength _CFDataGetBytePtr
 clang "${target[@]}" -c ios/lib/start.s -o "$b/start.o"
 program() { # output, objects and libraries...
     local output=$1; shift
@@ -114,10 +114,10 @@ build Nerves ios/app/Nerves.c
 build partition ios/partition/nerves-partition.c
 build gpt_plan ios/partition/gpt_plan.c
 build helper ios/helper/helper.c
-for unit in uboot_env slot bootimage wifi_region flash_check flash_read; do build "$unit" "ios/lib/$unit.c"; done
+for unit in uboot_env slot bootimage wifi_region bluetool flash_check flash_read; do build "$unit" "ios/lib/$unit.c"; done
 program "$out/Nerves" "$b/Nerves.o" "$b/stubs/libSystem.dylib" "$b/stubs/libobjc.dylib" "$b/stubs/UIKit.dylib"
 program "$out/nerves-ipad1-helper" "$b/helper.o" "$b/gpt_plan.o" "$b/uboot_env.o" "$b/slot.o" "$b/bootimage.o" \
-    "$b/wifi_region.o" "$b/flash_check.o" "$b/flash_read.o" "$b/stubs/libSystem.dylib" "$b/stubs/IOKit.dylib" \
+    "$b/wifi_region.o" "$b/bluetool.o" "$b/flash_check.o" "$b/flash_read.o" "$b/stubs/libSystem.dylib" "$b/stubs/IOKit.dylib" \
     "$b/stubs/CoreFoundation.dylib"
 program "$out/nerves-partition" "$b/partition.o" "$b/gpt_plan.o" "$b/flash_check.o" "$b/flash_read.o" \
     "$b/stubs/libSystem.dylib" "$b/stubs/IOKit.dylib" "$b/stubs/CoreFoundation.dylib"
