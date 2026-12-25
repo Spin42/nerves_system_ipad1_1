@@ -294,9 +294,9 @@
 				compatible = "apple,z2f13";
 				reg = <0>;
 				spi-max-frequency = <4800000>;
-				spi-cs-setup-delay-ns = <1000000>;
-				spi-cs-hold-delay-ns = <1000000>;
-				spi-cs-inactive-delay-ns = <1000000>;
+				spi-cs-setup-delay-ns = <50000>;
+				spi-cs-hold-delay-ns = <50000>;
+				spi-cs-inactive-delay-ns = <50000>;
 				vdd-supply = <&touch_vdd>;
 				clk32k-supply = <&touch_clk>;
 				reset-gpios = <&gpio 20 GPIO_ACTIVE_LOW>;
