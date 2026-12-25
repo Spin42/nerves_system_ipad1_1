@@ -1,0 +1,206 @@
+Subject: [PATCH] ASoC: cs42l61: find headset microphones and volume keys
+
+The microphone only shows with the CD3282's threshold set and after
+some 20 ms, so headsets passed for headphones and their button was not
+read. Report the volume keys too.
+---
+diff --git a/sound/soc/codecs/cs42l61.c b/sound/soc/codecs/cs42l61.c
+--- a/sound/soc/codecs/cs42l61.c
++++ b/sound/soc/codecs/cs42l61.c
+@@ -23,7 +23,7 @@
+  * bit 3 set while a plug is in, also with the codec off.  Its interrupt goes to
+  * the PMU, so it is polled.  A plug moves playback to the headphones, and
+  * back to the speakers when it comes out.  The CD3282 then looks for a
+- * microphone; with one, it is set to watch the headset's button, and register
++ * microphone; with one, it is set to watch the headset's buttons, and register
+  * 0x0d collects presses and releases until it is read.
+  */
+ 
+@@ -49,15 +49,23 @@
+ #define MIC_MAX		0x10c
+ #define MIC_START	0xf4	/* +20 dB */
+ 
++#define JACK_BUTTONS	(SND_JACK_BTN_0 | SND_JACK_BTN_1 | SND_JACK_BTN_2)
+ #define CD3282_MODE	0x00
+ #define CD3282_CONTROL	0x01
+-#define CD3282_BUTTONS	0x36
++#define CD3282_CONTROL_1	0x34
++#define CD3282_CONTROL_2	0x36
+ #define CD3282_BIAS	0x02
+ #define CD3282_SENSE	0x03
+ #define CD3282_EVENTS	0x0d
++#define CD3282_VOL_DOWN	BIT(0)
++#define CD3282_VOL_UP	BIT(1)
++#define CD3282_VOL_OFF	BIT(4)
+ #define CD3282_PRESSED	BIT(6)
+ #define CD3282_RELEASED	BIT(7)
++#define CD3282_MASK_1	0x08
++#define CD3282_MASK_2	0x09
+ #define CD3282_STATUS	0x0c
++#define CD3282_SHORT	BIT(0)
+ #define CD3282_MIC	BIT(1)
+ #define CD3282_PLUG	BIT(3)
+ #define JACK_POLL_MS	500
+@@ -87,7 +95,8 @@ struct cs42l61 {
+ 	struct snd_soc_component *component;
+ 	struct snd_soc_jack jack;
+ 	struct delayed_work jack_work;
+-	bool plug, plug_seen, mic_plug, button;
++	bool plug, plug_seen, mic_plug;
++	int buttons;
+ 	unsigned int button_polls;
+ };
+ 
+@@ -616,8 +625,8 @@ struct cd3282_mode {
+ 
+ static const struct cd3282_mode cd3282_off = { 0x01, 0x40, 0x7a };
+ static const struct cd3282_mode cd3282_detect_1 = { 0x25, 0x40, 0x7a };
+-static const struct cd3282_mode cd3282_detect_2 = { 0x32, 0x40, 0x7e };
+-static const struct cd3282_mode cd3282_button = { 0x37, 0x46, 0x7e };
++static const struct cd3282_mode cd3282_detect_2 = { 0x33, 0x40, 0x7e };
++static const struct cd3282_mode cd3282_buttons = { 0x3f, 0x46, 0x7e };
+ 
+ static void cd3282_set(struct i2c_client *chip, const struct cd3282_mode *m)
+ {
+@@ -628,49 +637,87 @@ static void cd3282_set(struct i2c_client *chip, const struct cd3282_mode *m)
+ 	i2c_smbus_write_byte_data(chip, CD3282_BIAS, m->bias);
+ }
+ 
+-/* Returns whether the plug has a microphone, and then watches its button. */
+-static bool cd3282_plugged(struct i2c_client *chip)
++/* right after a change of mode the chip can miss this write */
++static void cd3282_control(struct i2c_client *chip, u8 value)
++{
++	int i;
++
++	for (i = 0; i < 5; i++) {
++		i2c_smbus_write_byte_data(chip, CD3282_CONTROL, value);
++		if (i2c_smbus_read_byte_data(chip, CD3282_CONTROL) == value)
++			break;
++		msleep(10);
++	}
++	msleep(10);
++}
++
++static bool cd3282_has_mic(struct i2c_client *chip)
+ {
+ 	int v;
+ 
+ 	cd3282_set(chip, &cd3282_detect_1);
++	cd3282_control(chip, CD3282_CONTROL_1);
+ 	cd3282_set(chip, &cd3282_detect_2);
++	msleep(30);
+ 	v = i2c_smbus_read_byte_data(chip, CD3282_STATUS);
+-	if (v < 0 || !(v & CD3282_MIC)) {
+-		cd3282_set(chip, &cd3282_off);
++	/* plain headphones connect the microphone's contact to ground */
++	if (v < 0 || v & CD3282_SHORT)
++		return false;
++	if (v & CD3282_MIC)
++		return true;
++	cd3282_control(chip, CD3282_CONTROL_2);
++	v = i2c_smbus_read_byte_data(chip, CD3282_STATUS);
++	return v >= 0 && v & CD3282_MIC;
++}
++
++static void cd3282_unplugged(struct i2c_client *chip)
++{
++	i2c_smbus_write_byte_data(chip, CD3282_MASK_1, 0xff);
++	i2c_smbus_write_byte_data(chip, CD3282_MASK_2, 0xfc);
++	cd3282_set(chip, &cd3282_off);
++}
++
++/* Returns whether the plug has a microphone, and then watches its buttons. */
++static bool cd3282_plugged(struct i2c_client *chip)
++{
++	if (!cd3282_has_mic(chip)) {
++		cd3282_unplugged(chip);
+ 		return false;
+ 	}
+-	/* right after the detection the chip can miss this write */
+-	for (v = 0; v < 5; v++) {
+-		i2c_smbus_write_byte_data(chip, CD3282_CONTROL, CD3282_BUTTONS);
+-		if (i2c_smbus_read_byte_data(chip, CD3282_CONTROL) == CD3282_BUTTONS)
+-			break;
+-		msleep(10);
+-	}
+-	cd3282_set(chip, &cd3282_button);
++	cd3282_control(chip, CD3282_CONTROL_2);
++	i2c_smbus_write_byte_data(chip, CD3282_MASK_2, 0x3b);
++	i2c_smbus_write_byte_data(chip, CD3282_MASK_1, 0x20);
++	cd3282_set(chip, &cd3282_buttons);
+ 	/* the detection leaves events of its own */
+ 	i2c_smbus_read_byte_data(chip, CD3282_EVENTS);
+ 	return true;
+ }
+ 
+-static void cs42l61_button(struct cs42l61 *c, bool pressed)
++static void cs42l61_buttons(struct cs42l61 *c, int buttons)
+ {
+-	if (pressed == c->button)
++	if (buttons == c->buttons)
+ 		return;
+-	c->button = pressed;
+-	snd_soc_jack_report(&c->jack, pressed ? SND_JACK_BTN_0 : 0, SND_JACK_BTN_0);
++	c->buttons = buttons;
++	snd_soc_jack_report(&c->jack, buttons, JACK_BUTTONS);
+ }
+ 
+-static void cs42l61_read_button(struct cs42l61 *c)
++static void cs42l61_read_buttons(struct cs42l61 *c)
+ {
+ 	int v = i2c_smbus_read_byte_data(c->headset, CD3282_EVENTS);
+ 
+-	if (v < 0)
++	if (v <= 0)
+ 		return;
++	/* a short press can start and end within one read */
+ 	if (v & CD3282_PRESSED)
+-		cs42l61_button(c, true);
++		cs42l61_buttons(c, c->buttons | SND_JACK_BTN_0);
+ 	if (v & CD3282_RELEASED)
+-		cs42l61_button(c, false);
++		cs42l61_buttons(c, c->buttons & ~SND_JACK_BTN_0);
++	if (v & CD3282_VOL_UP)
++		cs42l61_buttons(c, c->buttons | SND_JACK_BTN_1);
++	if (v & CD3282_VOL_DOWN)
++		cs42l61_buttons(c, c->buttons | SND_JACK_BTN_2);
++	if (v & CD3282_VOL_OFF)
++		cs42l61_buttons(c, c->buttons & ~(SND_JACK_BTN_1 | SND_JACK_BTN_2));
+ }
+ 
+ static void cs42l61_jack_work(struct work_struct *work)
+@@ -680,7 +727,7 @@ static void cs42l61_jack_work(struct work_struct *work)
+ 	bool plug;
+ 
+ 	if (c->mic_plug) {
+-		cs42l61_read_button(c);
++		cs42l61_read_buttons(c);
+ 		if (++c->button_polls % (JACK_POLL_MS / BUTTON_POLL_MS)) {
+ 			wait = BUTTON_POLL_MS;
+ 			goto again;
+@@ -700,8 +747,8 @@ static void cs42l61_jack_work(struct work_struct *work)
+ 			if (plug) {
+ 				c->mic_plug = cd3282_plugged(c->headset);
+ 			} else if (c->mic_plug) {
+-				cs42l61_button(c, false);
+-				cd3282_set(c->headset, &cd3282_off);
++				cs42l61_buttons(c, 0);
++				cd3282_unplugged(c->headset);
+ 				c->mic_plug = false;
+ 			}
+ 			snd_soc_jack_report(&c->jack, !plug ? 0 : c->mic_plug ?
+@@ -726,10 +773,12 @@ static int cs42l61_component_probe(struct snd_soc_component *component)
+ 	if (!c->headset)
+ 		return 0;
+ 	ret = snd_soc_card_jack_new(component->card, "Headphone Jack",
+-				    SND_JACK_HEADSET | SND_JACK_BTN_0, &c->jack);
++				    SND_JACK_HEADSET | JACK_BUTTONS, &c->jack);
+ 	if (ret)
+ 		return ret;
+ 	snd_jack_set_key(c->jack.jack, SND_JACK_BTN_0, KEY_PLAYPAUSE);
++	snd_jack_set_key(c->jack.jack, SND_JACK_BTN_1, KEY_VOLUMEUP);
++	snd_jack_set_key(c->jack.jack, SND_JACK_BTN_2, KEY_VOLUMEDOWN);
+ 	queue_delayed_work(system_power_efficient_wq, &c->jack_work, 0);
+ 	return 0;
+ }

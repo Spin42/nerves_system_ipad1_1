@@ -249,9 +249,11 @@ Checked on two iPad1,1 (16 GB, iOS 5.1.1):
 | GPU (PowerVR SGX535): OpenGL ES 2 through EGL and GBM, `/dev/dri/renderD128` | yes |
 | Touchscreen, with Apple's firmware and the iPad's calibration copied from iOS | yes, up to 11 fingers, restarts by itself; one finger tried |
 | Speakers and microphone (ALSA) | yes |
-| Headphone jack, headset microphone and button | simulated only |
+| Headphones, switched to and from by the plug | yes |
+| Headset buttons (play/pause, volume) | yes |
+| Headset microphone | not checked with a voice yet |
 | Bluetooth adapter (`hci0`), with Apple's firmware copied from iOS | starts and scans with BlueZ (`ipad1-bluetooth start`); no device paired yet |
-| Accelerometer, compass, light sensor (IIO), clock, buttons | yes; buttons not pressed yet |
+| Accelerometer, compass, light sensor (IIO), clock, buttons | yes |
 | CPU at 500 MHz or 1 GHz by load | yes |
 | USB host, through `/sys/class/usb_role` | the controllers start; no device tried |
 | Sleep, with `ipad1-sleep [SECONDS]` | yes, woken by its alarm; Home, Sleep and touch not tried in Nerves. One sleep in testing did not come back and the watchdog restarted the iPad; the cause is not known |
