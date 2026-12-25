@@ -1,0 +1,85 @@
+Subject: [PATCH] ASoC: cs42l61: recover from a loose headset plug
+
+A short loss of contact puts the CD3282 to rest, and polling can miss
+it. Set it again when the microphone is gone, and try again when a plug
+goes in slowly.
+---
+diff --git a/sound/soc/codecs/cs42l61.c b/sound/soc/codecs/cs42l61.c
+--- a/sound/soc/codecs/cs42l61.c
++++ b/sound/soc/codecs/cs42l61.c
+@@ -71,6 +71,8 @@
+ #define JACK_POLL_MS	500
+ #define JACK_SETTLE_MS	200	/* a change counts when it is read twice */
+ #define BUTTON_POLL_MS	50
++#define MIC_TRIES	3	/* a plug can go in slowly */
++#define MIC_MISSES	2	/* the end of a press can look like one */
+ 
+ struct step {
+ 	u8 reg, mask, val;
+@@ -96,7 +98,7 @@ struct cs42l61 {
+ 	struct snd_soc_jack jack;
+ 	struct delayed_work jack_work;
+ 	bool plug, plug_seen, mic_plug;
+-	int buttons;
++	int buttons, mic_tries, mic_misses;
+ 	unsigned int button_polls;
+ };
+ 
+@@ -720,6 +722,36 @@ static void cs42l61_read_buttons(struct cs42l61 *c)
+ 		cs42l61_buttons(c, c->buttons & ~(SND_JACK_BTN_1 | SND_JACK_BTN_2));
+ }
+ 
++static void cs42l61_report_plug(struct cs42l61 *c)
++{
++	snd_soc_jack_report(&c->jack, !c->plug ? 0 : c->mic_plug ?
++			    SND_JACK_HEADSET : SND_JACK_HEADPHONE, SND_JACK_HEADSET);
++}
++
++/*
++ * A short loss of contact puts the CD3282 to rest without a change of its mode
++ * register: it then reports no microphone and no buttons until it is set again.
++ */
++static void cs42l61_check_mic(struct cs42l61 *c, int status)
++{
++	bool had_mic = c->mic_plug;
++
++	if (had_mic) {
++		c->mic_misses = status & CD3282_MIC ? 0 : c->mic_misses + 1;
++		if (c->mic_misses < MIC_MISSES)
++			return;
++		cs42l61_buttons(c, 0);
++		c->mic_tries = MIC_TRIES;
++	} else if (!c->mic_tries) {
++		return;
++	}
++	c->mic_misses = 0;
++	c->mic_tries--;
++	c->mic_plug = cd3282_plugged(c->headset);
++	if (c->mic_plug != had_mic)
++		cs42l61_report_plug(c);
++}
++
+ static void cs42l61_jack_work(struct work_struct *work)
+ {
+ 	struct cs42l61 *c = container_of(work, struct cs42l61, jack_work.work);
+@@ -746,15 +778,17 @@ static void cs42l61_jack_work(struct work_struct *work)
+ 								 "Headphone Playback Switch");
+ 			if (plug) {
+ 				c->mic_plug = cd3282_plugged(c->headset);
++				c->mic_tries = MIC_TRIES;
++				c->mic_misses = 0;
+ 			} else if (c->mic_plug) {
+ 				cs42l61_buttons(c, 0);
+ 				cd3282_unplugged(c->headset);
+ 				c->mic_plug = false;
+ 			}
+-			snd_soc_jack_report(&c->jack, !plug ? 0 : c->mic_plug ?
+-					    SND_JACK_HEADSET : SND_JACK_HEADPHONE,
+-					    SND_JACK_HEADSET);
++			cs42l61_report_plug(c);
+ 		}
++	} else if (v >= 0 && plug) {
++		cs42l61_check_mic(c, v);
+ 	}
+ 	if (v >= 0)
+ 		c->plug_seen = plug;
