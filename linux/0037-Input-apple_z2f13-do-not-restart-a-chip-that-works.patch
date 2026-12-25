@@ -1,0 +1,84 @@
+Subject: [PATCH] Input: apple_z2f13 - do not restart a chip that works
+
+An attention line held while the chip has nothing to read, or right
+after the start with a finger on the glass, is no failure: read on
+until it lets go. After a bad frame wait 1 ms before the next try, as
+iOS does.
+---
+diff --git a/drivers/input/touchscreen/apple_z2f13.c b/drivers/input/touchscreen/apple_z2f13.c
+--- a/drivers/input/touchscreen/apple_z2f13.c
++++ b/drivers/input/touchscreen/apple_z2f13.c
+@@ -429,6 +429,9 @@ static int z2_read_frame(struct z2 *z)
+ 	for (tries = 0; tries < 4; tries++) {
+ 		u8 cmd[] = { 0xeb, z->seq };
+ 
++		/* out of step with the chip: let it settle */
++		if (tries)
++			usleep_range(1000, 1500);
+ 		ret = z2_command(z, cmd, sizeof(cmd));
+ 		if (ret)
+ 			return ret;
+@@ -462,24 +465,35 @@ static int z2_read_frame(struct z2 *z)
+ 	return -EIO;
+ }
+ 
++/* The interrupt is an edge: read until the line is let go. A chip that reset
++ * itself holds it, and no edge would come. "Nothing to read" is no failure. */
++static void z2_read_frames(struct z2 *z)
++{
++	int bad = 0, empty = 0, ret;
++
++	do {
++		ret = z2_read_frame(z);
++		if (!ret)
++			bad = empty = 0;
++		else if (ret != -EAGAIN)
++			bad++;
++		else if (++empty > 1)
++			usleep_range(1000, 1500);
++		if (!gpiod_get_value_cansleep(z->irq_gpio))
++			return;
++	} while (bad < 6 && empty < 100);
++	WRITE_ONCE(z->running, false);
++	schedule_delayed_work(&z->restart, 0);
++}
++
+ static irqreturn_t z2_irq(int irq, void *data)
+ {
+ 	struct z2 *z = data;
+-	int bad = 0;
+ 
+-	if (!READ_ONCE(z->running)) {
++	if (READ_ONCE(z->running))
++		z2_read_frames(z);
++	else
+ 		complete(&z->attn);
+-		return IRQ_HANDLED;
+-	}
+-	/* The interrupt is an edge: read until the line is let go. A chip that
+-	 * reset itself holds it, and no edge would come. */
+-	while (bad < 6) {
+-		bad = z2_read_frame(z) ? bad + 1 : 0;
+-		if (!gpiod_get_value_cansleep(z->irq_gpio))
+-			return IRQ_HANDLED;
+-	}
+-	WRITE_ONCE(z->running, false);
+-	schedule_delayed_work(&z->restart, 0);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -491,13 +505,8 @@ static void z2_run(struct z2 *z)
+ 	z->seq = 1;
+ 	WRITE_ONCE(z->running, true);
+ 	disable_irq(irq);
+-	while (!z2_read_frame(z))
+-		;
++	z2_read_frames(z);
+ 	enable_irq(irq);
+-	if (gpiod_get_value_cansleep(z->irq_gpio)) {
+-		WRITE_ONCE(z->running, false);
+-		schedule_delayed_work(&z->restart, RESTART_DELAY);
+-	}
+ }
+ 
+ static void z2_restart(struct work_struct *work)
